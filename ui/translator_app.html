@@ -1,0 +1,3012 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Translate Helper — Antigravity MCP App</title>
+<style>
+:root {
+  --host-top-inset: 52px;
+
+  --bg-primary: var(--color-background-primary, #ffffff);
+  --bg-secondary: var(--color-background-secondary, #f6f7f9);
+  --bg-tertiary: var(--color-background-tertiary, #eceef2);
+  --bg-info: var(--color-background-info, #e8f1ff);
+  --bg-success: var(--color-background-success, #e6f6ec);
+  --bg-warning: var(--color-background-warning, #fff4e0);
+  --bg-danger: var(--color-background-danger, #fdeaea);
+
+  --text-primary: var(--color-text-primary, #1f2328);
+  --text-secondary: var(--color-text-secondary, #59636e);
+  --text-tertiary: var(--color-text-tertiary, #818b98);
+  --text-inverse: var(--color-text-inverse, #ffffff);
+  --text-info: var(--color-text-info, #0969da);
+  --text-success: var(--color-text-success, #1a7f37);
+  --text-warning: var(--color-text-warning, #9a6700);
+  --text-danger: var(--color-text-danger, #cf222e);
+
+  --border-primary: var(--color-border-primary, #d0d7de);
+  --border-secondary: var(--color-border-secondary, #e5e9ef);
+  --ring-primary: var(--color-ring-primary, #0969da);
+
+  --selected-bg: #edf2ff;
+  --selected-border: rgba(9, 105, 218, 0.35);
+  --selected-text: #0a3069;
+  --ready-bg: #f0f6ff;
+  --ready-border: rgba(9, 105, 218, 0.30);
+  --tooltip-bg: #1f2328;
+  --tooltip-text: #ffffff;
+  --job-grad-done: linear-gradient(135deg, #e6f7ed 0%, #f4fbf7 100%);
+  --job-grad-active: linear-gradient(135deg, #e8f1ff 0%, #f5f9ff 100%);
+  --job-grad-abnormal: linear-gradient(135deg, #fdecec 0%, #fff6ec 100%);
+
+  --font-sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif);
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --radius: 8px;
+  --radius-sm: 5px;
+}
+
+[data-theme="dark"] {
+  --bg-primary: var(--color-background-primary, #16181d);
+  --bg-secondary: var(--color-background-secondary, #1e2128);
+  --bg-tertiary: var(--color-background-tertiary, #282c34);
+  --bg-info: var(--color-background-info, #172b45);
+  --bg-success: var(--color-background-success, #132e1e);
+  --bg-warning: var(--color-background-warning, #382a10);
+  --bg-danger: var(--color-background-danger, #3c181b);
+
+  --text-primary: var(--color-text-primary, #e6edf3);
+  --text-secondary: var(--color-text-secondary, #9da7b3);
+  --text-tertiary: var(--color-text-tertiary, #768390);
+  --text-inverse: var(--color-text-inverse, #0d1117);
+  --text-info: var(--color-text-info, #58a6ff);
+  --text-success: var(--color-text-success, #3fb950);
+  --text-warning: var(--color-text-warning, #d29922);
+  --text-danger: var(--color-text-danger, #f85149);
+
+  --border-primary: var(--color-border-primary, #30363d);
+  --border-secondary: var(--color-border-secondary, #262b33);
+
+  --selected-bg: rgba(88, 166, 255, 0.15);
+  --selected-border: rgba(88, 166, 255, 0.42);
+  --selected-text: #c9e1ff;
+  --ready-bg: rgba(88, 166, 255, 0.10);
+  --ready-border: rgba(88, 166, 255, 0.35);
+  --tooltip-bg: #2d333b;
+  --tooltip-text: #e6edf3;
+  --job-grad-done: linear-gradient(135deg, rgba(63, 185, 80, 0.16) 0%, rgba(63, 185, 80, 0.04) 100%);
+  --job-grad-active: linear-gradient(135deg, rgba(88, 166, 255, 0.18) 0%, rgba(88, 166, 255, 0.04) 100%);
+  --job-grad-abnormal: linear-gradient(135deg, rgba(248, 81, 73, 0.18) 0%, rgba(210, 153, 34, 0.08) 100%);
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  padding-top: max(52px, var(--host-top-inset, 52px));
+  overflow: hidden;
+}
+
+/* Header & 4-Tab Nav */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-secondary);
+  border-top: 1px solid var(--border-secondary);
+  border-bottom: 1px solid var(--border-primary);
+  flex-shrink: 0;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 12px;
+  min-width: 0;
+}
+.conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  flex-shrink: 0;
+}
+.conn-dot.ok { background: var(--text-success); }
+.conn-dot.err { background: var(--text-danger); }
+
+.tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2px;
+  padding: 6px 8px 0;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-primary);
+  flex-shrink: 0;
+}
+.tab-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  border-bottom: none;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 6px 4px;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tab-btn:hover { color: var(--text-primary); background: var(--bg-tertiary); }
+.tab-btn.active {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border-color: var(--border-primary);
+  margin-bottom: -1px;
+  font-weight: 600;
+}
+
+/* Main scroll area */
+.main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px;
+}
+.tab-panel { display: none; }
+.tab-panel.active { display: block; }
+
+/* Cards & Layout */
+.card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius);
+  padding: 10px;
+  margin-bottom: 10px;
+}
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.field label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+/* Controls */
+select, input[type="text"], input[type="password"], input[type="number"], textarea {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  font-family: inherit;
+  font-size: 12px;
+  width: 100%;
+}
+select.inline-sel { width: auto; max-width: 160px; }
+textarea {
+  font-family: var(--font-mono);
+  resize: vertical;
+}
+input:focus, select:focus, textarea:focus {
+  outline: 2px solid var(--ring-primary);
+  outline-offset: -1px;
+}
+.btn {
+  appearance: none;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--bg-tertiary); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-primary {
+  background: var(--text-info);
+  border-color: var(--text-info);
+  color: #ffffff;
+}
+.btn-primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--text-info); }
+.btn-danger {
+  color: var(--text-danger);
+  border-color: var(--text-danger);
+}
+.btn-danger:hover:not(:disabled) { background: var(--bg-danger); }
+.btn-sm { padding: 3px 7px; font-size: 11px; }
+
+/* Toggle Switch */
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-secondary);
+}
+.switch-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.switch-title { font-size: 12px; font-weight: 500; }
+.switch-desc { font-size: 11px; color: var(--text-secondary); }
+.toggle {
+  position: relative;
+  display: inline-block;
+  width: 34px;
+  height: 19px;
+  flex-shrink: 0;
+}
+.toggle input { opacity: 0; width: 0; height: 0; }
+.toggle-slider {
+  position: absolute;
+  cursor: pointer;
+  inset: 0;
+  background: var(--border-primary);
+  border-radius: 99px;
+  transition: background 0.18s;
+}
+.toggle-slider:before {
+  content: "";
+  position: absolute;
+  height: 13px;
+  width: 13px;
+  left: 3px;
+  top: 3px;
+  background: #ffffff;
+  border-radius: 50%;
+  transition: transform 0.18s;
+}
+.toggle input:checked + .toggle-slider { background: var(--text-info); }
+.toggle input:checked + .toggle-slider:before { transform: translateX(15px); }
+
+/* Badges & Progress */
+.badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+.badge-done { background: var(--bg-success); color: var(--text-success); }
+.badge-done_external { background: var(--bg-info); color: var(--text-info); }
+.badge-blocked, .badge-refused, .badge-failed { background: var(--bg-danger); color: var(--text-danger); }
+.badge-suspect, .badge-retry_pending, .badge-in_progress { background: var(--bg-warning); color: var(--text-warning); }
+.badge-pending { background: var(--bg-tertiary); color: var(--text-secondary); }
+
+.progress-wrap {
+  width: 100%;
+  height: 6px;
+  background: var(--bg-tertiary);
+  border-radius: 99px;
+  overflow: hidden;
+  margin: 6px 0;
+}
+.progress-bar {
+  height: 100%;
+  background: var(--text-success);
+  transition: width 0.25s ease;
+}
+
+/* Collapsible Summary Bar */
+.collapse-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+.collapse-summary {
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+/* Inline Tooltip (?) for Compact Labels */
+.label-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.help-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: help;
+  position: relative;
+  flex-shrink: 0;
+  user-select: none;
+}
+.help-tip:hover,
+.help-tip:focus-visible {
+  border-color: var(--ring-primary);
+  color: var(--text-info);
+  outline: none;
+}
+.help-tip::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  width: max-content;
+  max-width: min(220px, calc(100vw - 64px));
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--tooltip-bg);
+  color: var(--tooltip-text);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.4;
+  white-space: normal;
+  word-break: break-word;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(2px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+  z-index: 90;
+}
+.help-tip:hover::after,
+.help-tip:focus-visible::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Checklist for Global Guides in Launch */
+.checklist {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 6px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm);
+}
+.check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.check-item:hover { background: var(--bg-secondary); }
+.check-item.is-selected {
+  background: var(--selected-bg);
+  border-color: var(--selected-border);
+}
+.check-item.is-selected:hover { background: var(--selected-bg); }
+.check-item input[type="checkbox"] { width: auto; margin-top: 2px; flex-shrink: 0; }
+.check-meta { min-width: 0; flex: 1; }
+.check-name { font-size: 12px; font-weight: 500; }
+.check-item.is-selected .check-name {
+  font-weight: 600;
+  color: var(--selected-text);
+}
+.check-sub { font-size: 11px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+#launchProjectSelect.is-selected {
+  background: var(--selected-bg);
+  border-color: var(--selected-border);
+  color: var(--selected-text);
+  font-weight: 600;
+  border-radius: 6px;
+}
+#launchSourcePath.is-ready {
+  background: var(--ready-bg);
+  border-color: var(--ready-border);
+}
+
+/* Single-column Compact Cards (Abnormal Chunks & Pure List Items) */
+.list-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.item-card {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.item-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.item-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.item-summary {
+  font-size: 11px;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.chunk-preview {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  padding: 5px 7px;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 64px;
+  overflow: hidden;
+}
+
+/* Details Accordion */
+details.card summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+details.card summary::-webkit-details-marker { display: none; }
+details.card[open] summary { margin-bottom: 8px; }
+
+/* Banner & Toast */
+.banner {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  margin-bottom: 8px;
+  font-size: 12px;
+  display: none;
+}
+.banner.show { display: block; }
+.banner-info { background: var(--bg-info); color: var(--text-info); border: 1px solid var(--border-primary); }
+.banner-success { background: var(--bg-success); color: var(--text-success); border: 1px solid var(--border-primary); }
+.banner-danger { background: var(--bg-danger); color: var(--text-danger); border: 1px solid var(--border-primary); }
+
+.mono { font-family: var(--font-mono); }
+.muted { color: var(--text-secondary); font-size: 11px; }
+.source-status-ok { color: var(--text-success); font-size: 11px; }
+.source-status-err { color: var(--text-danger); font-size: 11px; }
+.empty-state {
+  text-align: center;
+  padding: 16px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+/* Responsive Modal / Narrow-Screen Full-Screen Secondary View */
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.48);
+  z-index: 100;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  padding-top: max(56px, calc(var(--host-top-inset, 52px) + 8px));
+}
+.overlay.open { display: flex; }
+
+.modal-panel {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius);
+  width: min(680px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+}
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-primary);
+  flex-shrink: 0;
+}
+.modal-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modal-body {
+  padding: 12px;
+  overflow-y: auto;
+  flex: 1;
+}
+.modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-secondary);
+  border-top: 1px solid var(--border-primary);
+  flex-shrink: 0;
+}
+
+/* Narrow screen (< 560px): Full-Screen Secondary View */
+@media (max-width: 559px) {
+  .overlay {
+    padding: 0;
+    padding-top: max(52px, var(--host-top-inset, 52px));
+    background: var(--bg-primary);
+    align-items: stretch;
+    justify-content: stretch;
+  }
+  .modal-panel {
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+  }
+}
+
+/* Sub-tabs inside Work Project Modal */
+.subtabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border-primary);
+  padding-bottom: 6px;
+}
+.subtab-btn {
+  appearance: none;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+}
+.subtab-btn.active {
+  background: var(--text-info);
+  border-color: var(--text-info);
+  color: #ffffff;
+}
+.subtab-pane { display: none; }
+.subtab-pane.active { display: block; }
+
+.gloss-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-secondary);
+  border-radius: 4px;
+  font-size: 12px;
+}
+.gloss-text { min-width: 0; flex: 1; word-break: break-word; }
+
+/* History Jobs & Cache Archive Secondary Page */
+.entry-row-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.entry-row-card:hover {
+  border-color: var(--ring-primary);
+  background: var(--bg-primary);
+}
+.archive-view {
+  display: none;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-primary);
+}
+.archive-view.active {
+  display: flex;
+}
+.archive-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px 8px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-primary);
+  flex-shrink: 0;
+}
+.archive-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.archive-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.archive-subhint {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.archive-toolbar {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  flex-shrink: 0;
+}
+.archive-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px 12px 16px;
+}
+.job-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+.job-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius);
+  overflow: hidden;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.job-card:hover {
+  border-color: var(--ring-primary);
+}
+.job-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-secondary);
+  background: var(--job-grad-active);
+}
+.job-card.state-done .job-card-head { background: var(--job-grad-done); }
+.job-card.state-abnormal .job-card-head { background: var(--job-grad-abnormal); }
+.job-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  flex: 1;
+}
+.job-filename {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-meta-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.job-progress-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-secondary);
+}
+.job-progress-bar-bg {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  overflow: hidden;
+}
+.job-progress-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--text-info);
+  transition: width 0.2s ease;
+}
+.job-card.state-done .job-progress-bar-fill { background: var(--text-success); }
+.job-card.state-abnormal .job-progress-bar-fill { background: var(--text-warning); }
+.job-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.inline-confirm-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <span id="connDot" class="conn-dot" title="MCP Bridge"></span>
+      <span>Translate Helper</span>
+      <span id="connLabel" class="muted">连接中...</span>
+    </div>
+    <div class="row">
+      <span id="pingIndicator" class="muted" style="display:none;">● 预设在线</span>
+      <button id="btnRefresh" class="btn btn-sm" title="刷新数据">刷新</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="launch" role="tab">开局与补翻</button>
+    <button class="tab-btn" data-tab="guides" role="tab">全局规范库</button>
+    <button class="tab-btn" data-tab="projects" role="tab">作品与词库</button>
+    <button class="tab-btn" data-tab="apis" role="tab">外部 API</button>
+  </nav>
+
+  <main class="main">
+    <div id="toastBanner" class="banner"></div>
+
+    <!-- =================================================================== -->
+    <!-- TAB 1: 开局与补翻 (Default Sidebar View)                             -->
+    <!-- =================================================================== -->
+    <section id="tab-launch" class="tab-panel active">
+      <div id="extTaskBanner" class="banner banner-info"></div>
+
+      <!-- Upper Section: 开局规范配置 -->
+      <div class="card" id="launchConfigCard">
+        <div class="collapse-bar" id="launchCollapseBar" title="点击展开/折叠开局规范配置">
+          <div class="card-title" style="flex-shrink:0;">
+            <span>开局规范配置</span>
+          </div>
+          <div id="launchSummaryText" class="collapse-summary muted">未选择预设</div>
+          <button type="button" id="btnToggleLaunch" class="btn btn-sm">收起</button>
+        </div>
+
+        <div id="launchConfigBody" class="stack" style="margin-top:8px;">
+          <div class="field">
+            <label>
+              <span class="label-title-wrap">
+                <span>待翻文件路径</span>
+                <span class="help-tip" tabindex="0" data-tip="仅传本地绝对路径，消费一次后自动清空" title="仅传本地绝对路径，消费一次后自动清空" aria-label="仅传本地绝对路径，消费一次后自动清空">?</span>
+              </span>
+            </label>
+            <div class="row" style="flex-wrap:nowrap;">
+              <input type="text" id="launchSourcePath" placeholder="粘贴本地绝对路径，或点击右侧选择文件..." style="flex:1;min-width:0;" />
+              <button type="button" id="btnPickSourceFile" class="btn btn-sm">选择文件</button>
+            </div>
+            <div id="launchSourceStatus" class="muted" style="display:none;"></div>
+          </div>
+
+          <div class="field">
+            <label>
+              <span class="label-title-wrap">
+                <span>全局翻译规范</span>
+                <span class="help-tip" tabindex="0" data-tip="可多选，按勾选顺序拼接" title="可多选，按勾选顺序拼接" aria-label="可多选，按勾选顺序拼接">?</span>
+              </span>
+              <span id="launchGlobalCount" class="muted">已选 0 项</span>
+            </label>
+            <div id="launchGlobalChecklist" class="checklist">
+              <div class="empty-state" style="padding:8px;">暂无全局规范，请前往「全局规范库」新增</div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>
+              <span class="label-title-wrap">
+                <span>作品档案</span>
+                <span class="help-tip" tabindex="0" data-tip="单选，自动绑定该作品的专属规范与角色词库" title="单选，自动绑定该作品的专属规范与角色词库" aria-label="单选，自动绑定该作品的专属规范与角色词库">?</span>
+              </span>
+            </label>
+            <select id="launchProjectSelect">
+              <option value="">(不绑定作品档案)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label>
+              <span class="label-title-wrap">
+                <span>补充规范</span>
+                <span class="help-tip" tabindex="0" data-tip="未选预设时以此为准，消费一次后自动清空" title="未选预设时以此为准，消费一次后自动清空" aria-label="未选预设时以此为准，消费一次后自动清空">?</span>
+              </span>
+            </label>
+            <textarea id="launchSupplementary" rows="3" placeholder="可选：输入本次临时补充要求（如特殊口癖、禁词或试翻说明）..."></textarea>
+          </div>
+
+          <div class="switch-row">
+            <div class="switch-label">
+              <span class="switch-title">允许模型自动提炼规范</span>
+              <span class="switch-desc">默认关闭：未选规范时开局先向你确认，开启后由模型采样自动提炼</span>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="launchAutoExtract" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+
+          <div class="row-between">
+            <button type="button" id="btnClearLaunch" class="btn btn-sm">清空选择</button>
+            <div class="row">
+              <label style="display:flex;align-items:center;gap:4px;font-size:11px;cursor:pointer;">
+                <input type="checkbox" id="chkCopyWithGlossary" style="width:auto;" /> 附带词表
+              </label>
+              <button type="button" id="btnCopyLaunch" class="btn btn-sm btn-primary">一键复制规范</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Lower Section: 异常与拒翻块 -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>异常与拒翻块</span>
+            <span id="abnormalCountBadge" class="badge">0</span>
+          </div>
+          <select id="jobSelect" class="inline-sel" title="选择翻译任务"></select>
+        </div>
+
+        <div id="jobProgressStrip" style="display:none;margin-bottom:8px;">
+          <div class="row-between">
+            <span id="jobStageBadge" class="badge">-</span>
+            <span id="jobProgressText" class="muted">0%</span>
+          </div>
+          <div class="progress-wrap"><div id="jobProgressBar" class="progress-bar" style="width:0%"></div></div>
+        </div>
+
+        <div id="abnormalToolbar" class="row-between" style="margin-bottom:8px;display:none;">
+          <button type="button" id="btnMarkAllRetry" class="btn btn-sm">全部标记重翻</button>
+          <div class="row">
+            <select id="extApiSelect" class="inline-sel" title="外部补翻 API"></select>
+            <button type="button" id="btnExtAllAbnormal" class="btn btn-sm btn-primary">全部外部补翻</button>
+          </div>
+        </div>
+
+        <div id="abnormalCardsList" class="list-stack">
+          <div class="empty-state">暂无异常或拒翻切片</div>
+        </div>
+      </div>
+
+      <!-- Bottom Collapsible: 导出与手改回导 -->
+      <details class="card" id="exportDetails">
+        <summary>
+          <span>导出与手改回导</span>
+          <span class="muted">展开 / 收起</span>
+        </summary>
+        <div class="stack">
+          <div class="field">
+            <label>导出路径（留空则导出至默认任务目录）</label>
+            <input type="text" id="exportPathInput" placeholder="可选：C:\path\to\output.txt" />
+            <div class="row-between" style="margin-top:4px;">
+              <label style="display:flex;align-items:center;gap:4px;font-size:11px;cursor:pointer;">
+                <input type="checkbox" id="exportAnchorsChk" checked style="width:auto;" /> 含未翻锚点
+              </label>
+              <button type="button" id="btnExport" class="btn btn-sm">导出译文</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>回导手改后的锚点文件</label>
+            <div class="row">
+              <input type="text" id="importFixPathInput" placeholder="输入已修改的导出文件路径" style="flex:1;" />
+              <button type="button" id="btnImportFixes" class="btn btn-sm">回导修正</button>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <!-- Entry Card: 历史任务与缓存库 -->
+      <div class="card entry-row-card" id="btnOpenJobsArchiveCard" role="button" tabindex="0">
+        <div class="row" style="gap:8px;min-width:0;">
+          <span style="font-weight:600;font-size:13px;">历史任务与缓存库</span>
+          <span id="archiveJobCountBadge" class="badge">0 个</span>
+        </div>
+        <button type="button" id="btnOpenJobsArchive" class="btn btn-sm">管理 ›</button>
+      </div>
+
+      <!-- Bottom Read-only Info: 批翻子代理默认参数 -->
+      <div class="card" id="subagentInfoCard">
+        <div class="card-header" style="margin-bottom:6px;">
+          <div class="card-title"><span>批翻子代理默认参数</span></div>
+          <span class="muted">只读参考</span>
+        </div>
+        <div class="stack" style="gap:6px;font-size:12px;">
+          <div class="row-between" style="gap:8px;">
+            <span class="muted">调度类型 (TypeName)</span>
+            <code style="font-family:var(--font-mono);font-size:11px;padding:1px 6px;border-radius:4px;background:var(--bg-tertiary);">self</code>
+          </div>
+          <div class="row-between" style="gap:8px;">
+            <span class="muted">模型档位 (Model)</span>
+            <code style="font-family:var(--font-mono);font-size:11px;padding:1px 6px;border-radius:4px;background:var(--bg-tertiary);">inherit（继承当前对话模型）</code>
+          </div>
+          <div class="muted" style="font-size:11px;line-height:1.45;">
+            可用档位参考：<code style="font-family:var(--font-mono);">inherit</code> / <code style="font-family:var(--font-mono);">flash_lite</code> / <code style="font-family:var(--font-mono);">flash</code> / <code style="font-family:var(--font-mono);">pro</code>
+          </div>
+          <div style="padding:7px 9px;border-radius:var(--radius-sm);background:var(--bg-warning);color:var(--text-warning);font-size:11px;line-height:1.5;">
+            <strong>注意：</strong>随意修改子代理模型参数可能导致额度消耗显著上升，或因模型能力与译风不一致导致翻译效果变差。此处仅作展示不提供直接修改按钮；如确有需要，请在对话中直接让模型按需调整。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 2: 全局规范库 (Pure Item List)                                   -->
+    <!-- =================================================================== -->
+    <section id="tab-guides" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title"><span>全局翻译规范库（跨项目复用）</span></div>
+          <button type="button" id="btnNewGuide" class="btn btn-sm btn-primary">+ 新增</button>
+        </div>
+        <div id="guidesList" class="list-stack">
+          <div class="empty-state">暂无全局规范，点击「+ 新增」创建</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 3: 作品与词库 (Pure Item List)                                   -->
+    <!-- =================================================================== -->
+    <section id="tab-projects" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title"><span>作品档案与专属词库</span></div>
+          <button type="button" id="btnNewProject" class="btn btn-sm btn-primary">+ 新增</button>
+        </div>
+        <div id="projectsList" class="list-stack">
+          <div class="empty-state">暂无作品档案，点击「+ 新增」创建</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- TAB 4: 外部 API                                                      -->
+    <!-- =================================================================== -->
+    <section id="tab-apis" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title"><span>外部 OpenAI 兼容 API（仅本地私有）</span></div>
+          <button type="button" id="btnNewApi" class="btn btn-sm btn-primary">+ 新增</button>
+        </div>
+        <div id="apisList" class="list-stack">
+          <div class="empty-state">暂无外部 API 节点</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================================================================== -->
+  <!-- SECONDARY PAGE: 历史任务与缓存库                                        -->
+  <!-- ===================================================================== -->
+  <section id="jobsArchiveView" class="archive-view" aria-label="历史任务与缓存库">
+    <div class="archive-header">
+      <div class="archive-title-block">
+        <div class="archive-title-row">
+          <span>历史任务与缓存库</span>
+          <span id="archiveTotalBadge" class="badge">0 个</span>
+        </div>
+        <div class="archive-subhint">仅管理本地任务缓存，删除不影响原文件与词库</div>
+      </div>
+      <div class="row" style="gap:6px;flex-wrap:wrap;">
+        <button type="button" id="btnArchiveOpenRoot" class="btn btn-sm">打开总目录</button>
+        <span id="archiveClearAllWrap" class="inline-confirm-group">
+          <button type="button" id="btnArchiveClearAll" class="btn btn-sm btn-danger">清空全部</button>
+        </span>
+        <button type="button" id="btnArchiveBack" class="btn btn-sm btn-primary">← 返回首页</button>
+      </div>
+    </div>
+    <div class="archive-toolbar">
+      <input type="text" id="archiveSearchInput" placeholder="按文件名、project_id 或作品名实时筛选..." />
+    </div>
+    <div class="archive-body">
+      <div id="archiveJobsGrid" class="job-cards-grid">
+        <div class="empty-state">暂无历史任务缓存</div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- ===================================================================== -->
+<!-- MODAL / FULL-SCREEN SECONDARY VIEW: Global Style Guide Editor         -->
+<!-- ===================================================================== -->
+<div id="guideOverlay" class="overlay" role="dialog" aria-modal="true">
+  <div class="modal-panel">
+    <div class="modal-header">
+      <button type="button" class="btn btn-sm overlay-close" data-overlay="guideOverlay">← 返回列表</button>
+      <div id="guideModalTitle" class="modal-title">新增全局规范</div>
+      <span style="width:48px;"></span>
+    </div>
+    <div class="modal-body stack">
+      <input type="hidden" id="editGuideId" />
+      <div class="field">
+        <label>规范名称</label>
+        <input type="text" id="editGuideName" placeholder="例如：Galgame 通用口语译风" />
+      </div>
+      <div class="field">
+        <label>简短简介（可选）</label>
+        <input type="text" id="editGuideSummary" placeholder="例如：保留敬语落差、禁用翻译腔" />
+      </div>
+      <div class="field">
+        <label>规范正文 (Markdown)</label>
+        <textarea id="editGuideContent" rows="12" placeholder="编写跨项目复用的纯译风规范..."></textarea>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-sm overlay-close" data-overlay="guideOverlay">取消</button>
+      <button type="button" id="btnSaveGuideModal" class="btn btn-sm btn-primary">保存全局规范</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================================================================== -->
+<!-- MODAL / FULL-SCREEN SECONDARY VIEW: Work Project & Glossary Editor    -->
+<!-- ===================================================================== -->
+<div id="projectOverlay" class="overlay" role="dialog" aria-modal="true">
+  <div class="modal-panel">
+    <div class="modal-header">
+      <button type="button" class="btn btn-sm overlay-close" data-overlay="projectOverlay">← 返回列表</button>
+      <div id="projectModalTitle" class="modal-title">新增作品档案</div>
+      <span style="width:48px;"></span>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="editProjId" />
+      <div class="subtabs">
+        <button type="button" class="subtab-btn active" data-subtab="guide">作品规范</button>
+        <button type="button" class="subtab-btn" data-subtab="glossary" id="projGlossarySubtabBtn">角色表与词库 (0)</button>
+      </div>
+
+      <!-- Sub-tab 1: 作品规范 -->
+      <div id="projSubtab-guide" class="subtab-pane active stack">
+        <div class="field">
+          <label>作品名称</label>
+          <input type="text" id="editProjName" placeholder="例如：常轨脱离 Creative" />
+        </div>
+        <div class="field">
+          <label>简介（可选）</label>
+          <input type="text" id="editProjSummary" placeholder="例如：校园恋爱向，含主要角色称谓矩阵" />
+        </div>
+        <div class="field">
+          <label>作品专属规范 (style_guide.md)</label>
+          <textarea id="editProjGuide" rows="11" placeholder="在此编写该作品专属的人设、称谓矩阵、世界观规则..."></textarea>
+        </div>
+      </div>
+
+      <!-- Sub-tab 2: 角色表与词库 -->
+      <div id="projSubtab-glossary" class="subtab-pane stack">
+        <div class="row">
+          <input type="text" id="addGlossSrc" placeholder="原文 (src)" style="flex:1;min-width:90px;" />
+          <input type="text" id="addGlossDst" placeholder="译文 (dst)" style="flex:1;min-width:90px;" />
+          <input type="text" id="addGlossInfo" placeholder="备注 (可选)" style="flex:1;min-width:80px;" />
+          <button type="button" id="btnAddGlossRow" class="btn btn-sm">+ 添加</button>
+        </div>
+        <div id="projGlossaryList" class="list-stack" style="max-height:220px;overflow-y:auto;">
+          <div class="empty-state">暂无词条</div>
+        </div>
+        <div class="field">
+          <label>
+            <span>批量导入词库（LinguaGacha JSON / 简写字典 / GalTransl TSV）</span>
+          </label>
+          <textarea id="projGlossImportInput" rows="4" placeholder='例如：妃愛	妃爱	主角妹妹  或  [{"src":"桜","dst":"樱","info":"人名"}]'></textarea>
+          <div class="row-between" style="margin-top:4px;">
+            <select id="projGlossFormat" class="inline-sel">
+              <option value="auto">自动识别</option>
+              <option value="json">JSON</option>
+              <option value="tsv">TSV</option>
+            </select>
+            <button type="button" id="btnImportProjGloss" class="btn btn-sm">导入合并</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-sm overlay-close" data-overlay="projectOverlay">取消</button>
+      <button type="button" id="btnSaveProjectModal" class="btn btn-sm btn-primary">保存作品档案</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================================================================== -->
+<!-- MODAL / FULL-SCREEN SECONDARY VIEW: External API Editor               -->
+<!-- ===================================================================== -->
+<div id="apiOverlay" class="overlay" role="dialog" aria-modal="true">
+  <div class="modal-panel">
+    <div class="modal-header">
+      <button type="button" class="btn btn-sm overlay-close" data-overlay="apiOverlay">← 返回列表</button>
+      <div id="apiModalTitle" class="modal-title">新增 API 节点</div>
+      <span style="width:48px;"></span>
+    </div>
+    <div class="modal-body stack">
+      <div class="field">
+        <label>节点 ID（留空自动生成）</label>
+        <input type="text" id="apiId" placeholder="例如 deepseek_v3" />
+      </div>
+      <div class="field">
+        <label>显示名称</label>
+        <input type="text" id="apiName" placeholder="例如 DeepSeek V3 / 本地 Ollama" />
+      </div>
+      <div class="field">
+        <label>Base URL (OpenAI 兼容)</label>
+        <input type="text" id="apiBaseUrl" placeholder="https://api.openai.com/v1" />
+      </div>
+      <div class="field">
+        <label>模型名称 (model)</label>
+        <input type="text" id="apiModel" placeholder="deepseek-chat" />
+      </div>
+      <div class="field">
+        <label>API Key（仅存本地 config.json，绝不暴露给模型）</label>
+        <div class="row">
+          <input type="password" id="apiKey" placeholder="sk-..." style="flex:1;" />
+          <button type="button" id="btnToggleKey" class="btn btn-sm">显示</button>
+        </div>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:1;">
+          <label>超时 (秒)</label>
+          <input type="number" id="apiTimeout" value="90" min="5" max="600" />
+        </div>
+        <div class="field" style="flex:1;">
+          <label>温度</label>
+          <input type="number" id="apiTemp" value="0.3" min="0" max="2" step="0.1" />
+        </div>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+        <input type="checkbox" id="apiDefault" style="width:auto;" /> 设为默认补翻节点
+      </label>
+      <div id="apiTestResult" class="muted"></div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" id="btnTestApi" class="btn btn-sm">测试连通 (15s)</button>
+      <button type="button" id="btnSaveApiModal" class="btn btn-sm btn-primary">保存节点</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================================================================== -->
+<!-- 3rd-Tier Clipboard Fallback Readonly Box Overlay                      -->
+<!-- ===================================================================== -->
+<div id="copyFallbackOverlay" class="overlay" role="dialog" aria-modal="true">
+  <div class="modal-panel">
+    <div class="modal-header">
+      <button type="button" class="btn btn-sm overlay-close" data-overlay="copyFallbackOverlay">← 关闭</button>
+      <div class="modal-title">手动复制文本（已自动全选）</div>
+      <span style="width:48px;"></span>
+    </div>
+    <div class="modal-body stack">
+      <div class="muted">当前宿主环境限制剪贴板写入，请按 Ctrl+C 复制下方已选中文本：</div>
+      <textarea id="copyFallbackText" rows="12" readonly></textarea>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-sm btn-primary overlay-close" data-overlay="copyFallbackOverlay">完成</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  // =========================================================================
+  // 1. SEP-1865 MCP App JSON-RPC over postMessage Bridge (Zero Dependencies)
+  // =========================================================================
+  const pendingRequests = new Map();
+  let nextRpcId = 1;
+  let bridgeConnected = false;
+
+  function applyTheme(theme) {
+    if (theme === "dark" || theme === "light") {
+      document.documentElement.setAttribute("data-theme", theme);
+    }
+  }
+
+  function applyHostVariables(vars) {
+    if (!vars || typeof vars !== "object") return;
+    const root = document.documentElement.style;
+    Object.keys(vars).forEach(function (k) {
+      if (k.startsWith("--") && typeof vars[k] === "string") {
+        root.setProperty(k, vars[k]);
+      }
+    });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme) applyTheme(ctx.theme);
+    if (ctx.styles && ctx.styles.variables) {
+      applyHostVariables(ctx.styles.variables);
+    }
+    if (ctx.safeAreaInsets && typeof ctx.safeAreaInsets.top === "number") {
+      const topPx = Math.max(52, ctx.safeAreaInsets.top);
+      document.documentElement.style.setProperty("--host-top-inset", topPx + "px");
+    }
+  }
+
+  function postRpc(msg) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(msg, "*");
+    }
+  }
+
+  function sendRequest(method, params, timeoutMs) {
+    const id = nextRpcId++;
+    const limit = typeof timeoutMs === "number" ? timeoutMs : 25000;
+    return new Promise(function (resolve, reject) {
+      const timer = setTimeout(function () {
+        pendingRequests.delete(id);
+        reject(new Error("RPC timeout: " + method));
+      }, limit);
+      pendingRequests.set(id, {
+        resolve: function (val) { clearTimeout(timer); resolve(val); },
+        reject: function (err) { clearTimeout(timer); reject(err); }
+      });
+      postRpc({ jsonrpc: "2.0", id: id, method: method, params: params || {} });
+    });
+  }
+
+  function sendNotification(method, params) {
+    postRpc({ jsonrpc: "2.0", method: method, params: params || {} });
+  }
+
+  function extractToolPayload(res) {
+    if (!res) return {};
+    if (res.isError) {
+      const errText = (res.content && res.content[0] && res.content[0].text) || "Tool call failed";
+      throw new Error(errText);
+    }
+    if (res.structuredContent && typeof res.structuredContent === "object") {
+      return res.structuredContent;
+    }
+    if (res.content && res.content[0] && typeof res.content[0].text === "string") {
+      try {
+        return JSON.parse(res.content[0].text);
+      } catch (_) {
+        return { text: res.content[0].text };
+      }
+    }
+    return res;
+  }
+
+  async function callTool(name, args, timeoutMs) {
+    const res = await sendRequest("tools/call", { name: name, arguments: args || {} }, timeoutMs);
+    return extractToolPayload(res);
+  }
+
+  window.addEventListener("message", function (event) {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    if (Object.prototype.hasOwnProperty.call(msg, "id") && !msg.method) {
+      const entry = pendingRequests.get(msg.id);
+      if (entry) {
+        pendingRequests.delete(msg.id);
+        if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg.method && Object.prototype.hasOwnProperty.call(msg, "id")) {
+      if (msg.method === "ping") {
+        postRpc({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else {
+        postRpc({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: "Method not found: " + msg.method }
+        });
+      }
+      return;
+    }
+
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(msg.params);
+    } else if (msg.method === "ui/notifications/tool-result") {
+      const data = extractToolPayload(msg.params || {});
+      if (data && data.project_id) {
+        state.currentJobId = String(data.project_id);
+      }
+      refreshAll();
+    }
+  });
+
+  // =========================================================================
+  // 2. State, DOM Helpers & 3-Tier Clipboard Fallback
+  // =========================================================================
+  const state = {
+    guides: [],        // Lightweight global style guides metadata
+    projects: [],      // Lightweight work projects metadata
+    apis: [],          // External API profiles
+    jobs: [],          // Translation jobs
+    currentJobId: "",
+    jobDetail: null,
+    preset: {
+      global_guide_ids: [],
+      project_id: "",
+      supplementary_guide: "",
+      source_path: "",
+      auto_extract: false
+    },
+    sourceMeta: {
+      exists: false,
+      file_name: "",
+      size_bytes: 0
+    },
+    launchCollapsed: false,
+    launchUserToggled: false,
+    editingProjectGlossary: [],
+    pingTimer: null,
+    pollTimer: null,
+    savePresetTimer: null
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function escapeHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  let toastTimer = null;
+  function showToast(text, kind) {
+    const el = $("toastBanner");
+    el.className = "banner show banner-" + (kind || "info");
+    el.textContent = text;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.className = "banner"; }, 4200);
+  }
+
+  function setConnStatus(ok, label) {
+    $("connDot").className = "conn-dot " + (ok ? "ok" : "err");
+    $("connLabel").textContent = label;
+  }
+
+  function openOverlay(id) {
+    const el = $(id);
+    if (el) el.classList.add("open");
+  }
+
+  function closeOverlay(id) {
+    const el = $(id);
+    if (el) el.classList.remove("open");
+  }
+
+  function closeTopOverlay() {
+    const ids = ["copyFallbackOverlay", "apiOverlay", "projectOverlay", "guideOverlay"];
+    for (let i = 0; i < ids.length; i++) {
+      const el = $(ids[i]);
+      if (el && el.classList.contains("open")) {
+        el.classList.remove("open");
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 3-Tier Clipboard Fallback: navigator.clipboard -> execCommand('copy') -> readonly selectable box
+  async function copyTextWithFallback(text, successMsg) {
+    const str = String(text || "");
+    if (!str) {
+      showToast("没有可复制的内容", "danger");
+      return false;
+    }
+
+    // Tier 1: navigator.clipboard.writeText
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(str);
+        showToast(successMsg || "已复制到剪贴板", "success");
+        return true;
+      }
+    } catch (_) {
+      // Fall through to Tier 2
+    }
+
+    // Tier 2: hidden textarea + document.execCommand('copy')
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand && document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) {
+        showToast(successMsg || "已复制到剪贴板", "success");
+        return true;
+      }
+    } catch (_) {
+      // Fall through to Tier 3
+    }
+
+    // Tier 3: Readonly selectable box modal
+    const box = $("copyFallbackText");
+    box.value = str;
+    openOverlay("copyFallbackOverlay");
+    setTimeout(function () {
+      box.focus();
+      box.select();
+    }, 30);
+    return false;
+  }
+
+  // =========================================================================
+  // 3. Heartbeat (app_ping every 15s ONLY when visible & preset non-empty)
+  // =========================================================================
+  function hasActivePreset() {
+    const p = state.preset || {};
+    return Boolean(
+      (Array.isArray(p.global_guide_ids) && p.global_guide_ids.length > 0) ||
+      (p.project_id && String(p.project_id).trim()) ||
+      (p.supplementary_guide && String(p.supplementary_guide).trim()) ||
+      (p.source_path && String(p.source_path).trim())
+    );
+  }
+
+  function normalizeSourcePathInput(raw) {
+    let text = String(raw == null ? "" : raw).trim();
+    while (
+      text.length >= 2 &&
+      ((text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') ||
+        (text.charAt(0) === "'" && text.charAt(text.length - 1) === "'"))
+    ) {
+      text = text.slice(1, -1).trim();
+    }
+    return text;
+  }
+
+  function formatFileSize(bytes) {
+    const n = Number(bytes || 0);
+    if (!isFinite(n) || n <= 0) return "0 B";
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function extractBaseName(pathStr) {
+    const cleaned = normalizeSourcePathInput(pathStr);
+    if (!cleaned) return "";
+    const parts = cleaned.split(/[\\/]/);
+    return parts[parts.length - 1] || cleaned;
+  }
+
+  async function sendUiPingOnce() {
+    if (!bridgeConnected) return;
+    if (document.visibilityState !== "visible") return;
+    if (!hasActivePreset()) return;
+    try {
+      await callTool("app_ping", {}, 5000);
+    } catch (_) {
+      // Silent heartbeat failure
+    }
+  }
+
+  function syncPingLoop(sendImmediate) {
+    const shouldRun = bridgeConnected && document.visibilityState === "visible" && hasActivePreset();
+    $("pingIndicator").style.display = shouldRun ? "inline" : "none";
+
+    if (!shouldRun) {
+      if (state.pingTimer) {
+        clearInterval(state.pingTimer);
+        state.pingTimer = null;
+      }
+      return;
+    }
+
+    if (sendImmediate) {
+      sendUiPingOnce();
+    }
+    if (!state.pingTimer) {
+      state.pingTimer = setInterval(sendUiPingOnce, 15000);
+    }
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    syncPingLoop(document.visibilityState === "visible");
+  });
+  window.addEventListener("beforeunload", function () {
+    if (state.pingTimer) {
+      clearInterval(state.pingTimer);
+      state.pingTimer = null;
+    }
+  });
+
+  // =========================================================================
+  // 4. Data Loaders
+  // =========================================================================
+  async function loadGuides() {
+    const data = await callTool("app_guides", { action: "list", include_content: false });
+    state.guides = Array.isArray(data.style_guides) ? data.style_guides : [];
+    renderGuidesList();
+    renderLaunchConfig();
+  }
+
+  async function loadProjects() {
+    const data = await callTool("app_projects", { action: "list" });
+    state.projects = Array.isArray(data.projects) ? data.projects : [];
+    renderProjectsList();
+    renderLaunchConfig();
+  }
+
+  async function loadLaunchPreset() {
+    const data = await callTool("app_launch", { action: "get" });
+    if (data && data.preset) {
+      state.preset = {
+        global_guide_ids: Array.isArray(data.preset.global_guide_ids) ? data.preset.global_guide_ids : [],
+        project_id: data.preset.project_id || "",
+        supplementary_guide: data.preset.supplementary_guide || "",
+        source_path: data.preset.source_path || "",
+        auto_extract: !!data.preset.auto_extract
+      };
+      state.sourceMeta = {
+        exists: !!data.exists,
+        file_name: data.file_name || extractBaseName(state.preset.source_path),
+        size_bytes: Number(data.size_bytes || 0)
+      };
+    }
+    renderLaunchConfig();
+    syncPingLoop(true);
+  }
+
+  async function loadApis() {
+    const data = await callTool("app_apis", { action: "list" });
+    state.apis = Array.isArray(data.external_apis) ? data.external_apis : [];
+    renderApisList();
+    renderExtApiSelect();
+  }
+
+  function syncJobsUI(jobsList) {
+    state.jobs = Array.isArray(jobsList) ? jobsList : [];
+    const countLabel = state.jobs.length + " 个";
+    if ($("archiveJobCountBadge")) $("archiveJobCountBadge").textContent = countLabel;
+    if ($("archiveTotalBadge")) $("archiveTotalBadge").textContent = countLabel;
+
+    const sel = $("jobSelect");
+    sel.innerHTML = "";
+    if (!state.jobs.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "(无运行任务)";
+      sel.appendChild(opt);
+      state.currentJobId = "";
+      state.jobDetail = null;
+      renderAbnormalSection();
+      renderArchiveJobs();
+      return;
+    }
+    const exists = state.jobs.some(function (j) { return j.project_id === state.currentJobId; });
+    if (!exists) state.currentJobId = state.jobs[0].project_id;
+    state.jobs.forEach(function (j) {
+      const opt = document.createElement("option");
+      opt.value = j.project_id;
+      opt.textContent = j.project_id + " (" + (j.progress_pct || 0) + "%)";
+      if (j.project_id === state.currentJobId) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    renderArchiveJobs();
+  }
+
+  async function loadJobs() {
+    const data = await callTool("app_jobs", { action: "list_jobs" });
+    syncJobsUI(data && data.jobs);
+  }
+
+  async function loadJobDetail() {
+    if (!state.currentJobId) {
+      state.jobDetail = null;
+      renderAbnormalSection();
+      return;
+    }
+    state.jobDetail = await callTool("app_jobs", { action: "detail", project_id: state.currentJobId });
+    renderAbnormalSection();
+  }
+
+  async function refreshAll() {
+    if (!bridgeConnected) return;
+    try {
+      await Promise.all([loadGuides(), loadProjects(), loadApis(), loadJobs()]);
+      await Promise.all([loadLaunchPreset(), loadJobDetail()]);
+    } catch (err) {
+      showToast("刷新失败: " + err.message, "danger");
+    }
+  }
+
+  // =========================================================================
+  // 5. Renderers
+  // =========================================================================
+  function getAbnormalChunks() {
+    const chunks = (state.jobDetail && state.jobDetail.chunks) || [];
+    return chunks.filter(function (c) {
+      return c.status === "refused" || c.status === "blocked" || c.status === "suspect" || c.status === "retry_pending";
+    });
+  }
+
+  function updateLaunchCollapseUI() {
+    const body = $("launchConfigBody");
+    const btn = $("btnToggleLaunch");
+    body.style.display = state.launchCollapsed ? "none" : "flex";
+    btn.textContent = state.launchCollapsed ? "展开" : "收起";
+  }
+
+  function renderLaunchSourceStatus() {
+    const statusEl = $("launchSourceStatus");
+    const srcInput = $("launchSourcePath");
+    const src = normalizeSourcePathInput(state.preset.source_path || "");
+    if (!src) {
+      statusEl.style.display = "none";
+      statusEl.textContent = "";
+      statusEl.className = "muted";
+      if (srcInput) srcInput.classList.remove("is-ready");
+      return;
+    }
+    const meta = state.sourceMeta || {};
+    const fname = meta.file_name || extractBaseName(src);
+    statusEl.style.display = "block";
+    if (meta.exists) {
+      statusEl.className = "source-status-ok";
+      statusEl.textContent = "✓ " + fname + " (" + formatFileSize(meta.size_bytes) + ")";
+      if (srcInput) srcInput.classList.add("is-ready");
+    } else {
+      statusEl.className = "source-status-err";
+      statusEl.textContent = "✕ 文件不存在：" + fname;
+      if (srcInput) srcInput.classList.remove("is-ready");
+    }
+  }
+
+  function renderLaunchSummary() {
+    const parts = [];
+    const src = normalizeSourcePathInput(state.preset.source_path || "");
+    if (src) {
+      const fname = (state.sourceMeta && state.sourceMeta.file_name) || extractBaseName(src);
+      parts.push("文件: " + fname);
+    }
+    const gMap = {};
+    state.guides.forEach(function (g) { gMap[g.id] = g.name || g.id; });
+    const gids = state.preset.global_guide_ids || [];
+    if (gids.length) {
+      parts.push("全局: " + gids.map(function (id) { return gMap[id] || id; }).join(" + "));
+    }
+    if (state.preset.project_id) {
+      const found = state.projects.find(function (p) { return p.id === state.preset.project_id; });
+      parts.push("作品: " + (found ? found.name : state.preset.project_id));
+    }
+    if ((state.preset.supplementary_guide || "").trim()) {
+      parts.push("含补充规范");
+    }
+    if (!parts.length) {
+      parts.push(state.preset.auto_extract ? "空预设（允许自动提炼）" : "未选择预设");
+    }
+    $("launchSummaryText").textContent = parts.join(" · ");
+  }
+
+  function renderLaunchConfig() {
+    const srcInput = $("launchSourcePath");
+    const curSrc = state.preset.source_path || "";
+    if (srcInput && srcInput.value !== curSrc) {
+      srcInput.value = curSrc;
+    }
+    renderLaunchSourceStatus();
+
+    const selectedIds = new Set(state.preset.global_guide_ids || []);
+    $("launchGlobalCount").textContent = "已选 " + selectedIds.size + " 项";
+
+    const listEl = $("launchGlobalChecklist");
+    if (!state.guides.length) {
+      listEl.innerHTML = '<div class="empty-state" style="padding:8px;">暂无全局规范，请前往「全局规范库」新增</div>';
+    } else {
+      listEl.innerHTML = state.guides.map(function (g) {
+        const isSel = selectedIds.has(g.id);
+        const checked = isSel ? "checked" : "";
+        return (
+          '<label class="check-item' + (isSel ? " is-selected" : "") + '">' +
+          '<input type="checkbox" class="launch-guide-chk" value="' + escapeHtml(g.id) + '" ' + checked + " />" +
+          '<div class="check-meta">' +
+            '<div class="check-name">' + escapeHtml(g.name || g.id) + "</div>" +
+            (g.summary ? '<div class="check-sub">' + escapeHtml(g.summary) + "</div>" : "") +
+          "</div>" +
+          "</label>"
+        );
+      }).join("");
+    }
+
+    const projSel = $("launchProjectSelect");
+    const curProj = state.preset.project_id || "";
+    projSel.innerHTML = '<option value="">(不绑定作品档案)</option>';
+    state.projects.forEach(function (p) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.name + " (词条 " + (p.glossary_count || 0) + ")";
+      if (p.id === curProj) opt.selected = true;
+      projSel.appendChild(opt);
+    });
+    projSel.classList.toggle("is-selected", !!curProj);
+
+    if ($("launchSupplementary").value !== (state.preset.supplementary_guide || "")) {
+      $("launchSupplementary").value = state.preset.supplementary_guide || "";
+    }
+    $("launchAutoExtract").checked = !!state.preset.auto_extract;
+    renderLaunchSummary();
+    updateLaunchCollapseUI();
+  }
+
+  function renderAbnormalSection() {
+    const d = state.jobDetail;
+    const listEl = $("abnormalCardsList");
+    const strip = $("jobProgressStrip");
+    const toolbar = $("abnormalToolbar");
+
+    if (!d) {
+      strip.style.display = "none";
+      toolbar.style.display = "none";
+      $("abnormalCountBadge").textContent = "0";
+      listEl.innerHTML = '<div class="empty-state">暂无运行中的翻译任务</div>';
+      return;
+    }
+
+    strip.style.display = "block";
+    const pct = typeof d.progress_pct === "number" ? d.progress_pct : 0;
+    $("jobStageBadge").textContent = d.stage || "init";
+    $("jobProgressText").textContent = pct + "% (" + (d.done_chunks || 0) + "/" + (d.total_chunks || 0) + ")";
+    $("jobProgressBar").style.width = Math.min(100, Math.max(0, pct)) + "%";
+
+    const abnormal = getAbnormalChunks();
+    $("abnormalCountBadge").textContent = String(abnormal.length);
+    $("abnormalCountBadge").className = "badge " + (abnormal.length > 0 ? "badge-refused" : "badge-done");
+
+    // Auto-collapse upper launch config when abnormal chunks exist (unless user manually toggled)
+    if (!state.launchUserToggled) {
+      state.launchCollapsed = abnormal.length > 0;
+      updateLaunchCollapseUI();
+    }
+
+    if (!abnormal.length) {
+      toolbar.style.display = "none";
+      listEl.innerHTML = '<div class="empty-state">当前任务无异常或拒翻切片</div>';
+      return;
+    }
+
+    toolbar.style.display = "flex";
+    listEl.innerHTML = abnormal.map(function (c) {
+      const cidLabel = /^\d+$/.test(String(c.chunk_id)) ? String(c.chunk_id).padStart(2, "0") : String(c.chunk_id);
+      const statusLabelMap = {
+        refused: "拒翻",
+        blocked: "截断",
+        suspect: "疑似异常",
+        retry_pending: "待重翻"
+      };
+      const stLabel = statusLabelMap[c.status] || c.status;
+      const preview = c.reason ? c.reason : (c.source_preview || c.text_preview || "");
+      return (
+        '<div class="item-card">' +
+          '<div class="item-card-top">' +
+            '<div class="row">' +
+              '<strong class="mono">#' + escapeHtml(cidLabel) + "</strong>" +
+              '<span class="badge badge-' + escapeHtml(c.status) + '">' + escapeHtml(stLabel) + "</span>" +
+              '<span class="muted">卷 ' + escapeHtml(c.volume_index) + " · " + escapeHtml(c.char_count || 0) + "字</span>" +
+            "</div>" +
+          "</div>" +
+          (preview ? '<div class="chunk-preview">' + escapeHtml(preview) + "</div>" : "") +
+          '<div class="row-between">' +
+            '<button type="button" class="btn btn-sm card-mark-retry-btn" data-cid="' + escapeHtml(c.chunk_id) + '">标记重翻</button>' +
+            '<button type="button" class="btn btn-sm btn-primary card-ext-btn" data-cid="' + escapeHtml(c.chunk_id) + '">外部API补翻</button>' +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function renderGuidesList() {
+    const el = $("guidesList");
+    if (!state.guides.length) {
+      el.innerHTML = '<div class="empty-state">暂无全局规范，点击「+ 新增」创建</div>';
+      return;
+    }
+    el.innerHTML = state.guides.map(function (g) {
+      return (
+        '<div class="item-card">' +
+          '<div class="item-card-top">' +
+            '<div class="item-title">' + escapeHtml(g.name || g.id) + "</div>" +
+            '<span class="badge">' + escapeHtml(g.chars || 0) + " 字</span>" +
+          "</div>" +
+          '<div class="item-summary">' + escapeHtml(g.summary || "无简介") + "</div>" +
+          '<div class="row-between">' +
+            '<span class="muted mono">' + escapeHtml(g.id) + "</span>" +
+            '<div class="row">' +
+              '<button type="button" class="btn btn-sm guide-edit-btn" data-id="' + escapeHtml(g.id) + '">编辑</button>' +
+              '<button type="button" class="btn btn-sm btn-danger guide-del-btn" data-id="' + escapeHtml(g.id) + '">删除</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function renderProjectsList() {
+    const el = $("projectsList");
+    if (!state.projects.length) {
+      el.innerHTML = '<div class="empty-state">暂无作品档案，点击「+ 新增」创建</div>';
+      return;
+    }
+    el.innerHTML = state.projects.map(function (p) {
+      return (
+        '<div class="item-card">' +
+          '<div class="item-card-top">' +
+            '<div class="item-title">' + escapeHtml(p.name || p.id) + "</div>" +
+            '<span class="badge badge-done">词条 ' + escapeHtml(p.glossary_count || 0) + "</span>" +
+          "</div>" +
+          '<div class="item-summary">' + escapeHtml(p.summary || "无简介") + "</div>" +
+          '<div class="row-between">' +
+            '<span class="muted mono">' + escapeHtml(p.id) + "</span>" +
+            '<div class="row">' +
+              '<button type="button" class="btn btn-sm proj-edit-btn" data-id="' + escapeHtml(p.id) + '">编辑</button>' +
+              '<button type="button" class="btn btn-sm btn-danger proj-del-btn" data-id="' + escapeHtml(p.id) + '">删除</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function renderEditingProjectGlossary() {
+    const list = state.editingProjectGlossary || [];
+    $("projGlossarySubtabBtn").textContent = "角色表与词库 (" + list.length + ")";
+    const el = $("projGlossaryList");
+    if (!list.length) {
+      el.innerHTML = '<div class="empty-state">暂无词条</div>';
+      return;
+    }
+    el.innerHTML = list.map(function (g, idx) {
+      const info = g.info ? " · " + g.info : "";
+      return (
+        '<div class="gloss-item">' +
+          '<div class="gloss-text"><span class="mono">' + escapeHtml(g.src) + "</span> → <strong>" + escapeHtml(g.dst) + "</strong>" +
+          '<span class="muted">' + escapeHtml(info) + "</span></div>" +
+          '<button type="button" class="btn btn-sm btn-danger gloss-rm-btn" data-idx="' + idx + '">删</button>' +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function renderExtApiSelect() {
+    const sel = $("extApiSelect");
+    sel.innerHTML = "";
+    if (!state.apis.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "(未配置 API)";
+      sel.appendChild(opt);
+      return;
+    }
+    state.apis.forEach(function (a) {
+      const opt = document.createElement("option");
+      opt.value = a.id;
+      opt.textContent = a.name + (a.is_default ? " [默认]" : "");
+      if (a.is_default) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  }
+
+  function renderApisList() {
+    const el = $("apisList");
+    if (!state.apis.length) {
+      el.innerHTML = '<div class="empty-state">暂无外部 API 节点，点击「+ 新增」添加</div>';
+      return;
+    }
+    el.innerHTML = state.apis.map(function (a) {
+      const defBadge = a.is_default ? '<span class="badge badge-done">默认</span>' : "";
+      return (
+        '<div class="item-card">' +
+          '<div class="item-card-top">' +
+            '<div class="item-title">' + escapeHtml(a.name || a.id) + "</div>" +
+            defBadge +
+          "</div>" +
+          '<div class="item-summary mono">' + escapeHtml(a.model || "-") + " · " + escapeHtml(a.base_url || "-") + "</div>" +
+          '<div class="row-between">' +
+            '<span class="muted mono">' + escapeHtml(a.id) + "</span>" +
+            '<div class="row">' +
+              '<button type="button" class="btn btn-sm api-edit-btn" data-id="' + escapeHtml(a.id) + '">编辑</button>' +
+              '<button type="button" class="btn btn-sm btn-danger api-del-btn" data-id="' + escapeHtml(a.id) + '">删除</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  // =========================================================================
+  // 6. Launch Preset Persistence & External Task Polling
+  // =========================================================================
+  async function persistLaunchPreset() {
+    renderLaunchSummary();
+    syncPingLoop(true);
+    if (!bridgeConnected) return;
+    try {
+      const res = await callTool("app_launch", { action: "save", preset: state.preset });
+      if (res && res.preset) {
+        state.preset = {
+          global_guide_ids: Array.isArray(res.preset.global_guide_ids) ? res.preset.global_guide_ids : [],
+          project_id: res.preset.project_id || "",
+          supplementary_guide: res.preset.supplementary_guide || "",
+          source_path: res.preset.source_path || "",
+          auto_extract: !!res.preset.auto_extract
+        };
+        state.sourceMeta = {
+          exists: !!res.exists,
+          file_name: res.file_name || extractBaseName(state.preset.source_path),
+          size_bytes: Number(res.size_bytes || 0)
+        };
+        if ($("launchSourcePath").value !== state.preset.source_path) {
+          $("launchSourcePath").value = state.preset.source_path;
+        }
+        renderLaunchSourceStatus();
+        renderLaunchSummary();
+        syncPingLoop(true);
+      }
+    } catch (err) {
+      showToast("保存开局预设失败: " + err.message, "danger");
+    }
+  }
+
+  function schedulePersistLaunchPreset() {
+    renderLaunchSummary();
+    syncPingLoop(true);
+    if (state.savePresetTimer) clearTimeout(state.savePresetTimer);
+    state.savePresetTimer = setTimeout(persistLaunchPreset, 350);
+  }
+
+  function startPollingExternalTask(taskId) {
+    const banner = $("extTaskBanner");
+    banner.className = "banner show banner-info";
+    banner.textContent = "外部 API 补翻任务进行中 (" + taskId + ")...";
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(async function () {
+      try {
+        const st = await callTool("app_jobs", { action: "ext_task", task_id: taskId });
+        const doneN = (st.completed || []).length;
+        const failN = Object.keys(st.failed || {}).length;
+        const totalN = (st.chunk_ids || []).length;
+        banner.textContent = "外部补翻 [" + taskId + "] " + st.status + " · 完成 " + doneN + "/" + totalN + (failN ? " · 失败 " + failN : "");
+        if (st.status !== "running") {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+          banner.className = "banner show " + (failN > 0 && doneN === 0 ? "banner-danger" : "banner-success");
+          await loadJobDetail();
+        }
+      } catch (err) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        banner.className = "banner show banner-danger";
+        banner.textContent = "轮询外部任务失败: " + err.message;
+      }
+    }, 1200);
+  }
+
+  // =========================================================================
+  // 7. Event Bindings
+  // =========================================================================
+  // Top 4 Tabs
+  document.querySelectorAll(".tab-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const target = btn.getAttribute("data-tab");
+      document.querySelectorAll(".tab-btn").forEach(function (b) { b.classList.remove("active"); });
+      document.querySelectorAll(".tab-panel").forEach(function (p) { p.classList.remove("active"); });
+      btn.classList.add("active");
+      $("tab-" + target).classList.add("active");
+    });
+  });
+
+  // Work Project internal sub-tabs
+  document.querySelectorAll(".subtab-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const sub = btn.getAttribute("data-subtab");
+      document.querySelectorAll(".subtab-btn").forEach(function (b) { b.classList.remove("active"); });
+      document.querySelectorAll(".subtab-pane").forEach(function (p) { p.classList.remove("active"); });
+      btn.classList.add("active");
+      $("projSubtab-" + sub).classList.add("active");
+    });
+  });
+
+  // Overlay close buttons & Esc key
+  document.querySelectorAll(".overlay-close").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      closeOverlay(btn.getAttribute("data-overlay"));
+    });
+  });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") {
+      closeTopOverlay();
+    }
+  });
+
+  $("btnRefresh").addEventListener("click", refreshAll);
+
+  // Launch Config collapse toggle
+  $("launchCollapseBar").addEventListener("click", function () {
+    state.launchUserToggled = true;
+    state.launchCollapsed = !state.launchCollapsed;
+    updateLaunchCollapseUI();
+  });
+
+  // Launch Config interactions
+  function commitLaunchSourcePath() {
+    const cleaned = normalizeSourcePathInput($("launchSourcePath").value);
+    $("launchSourcePath").value = cleaned;
+    state.preset.source_path = cleaned;
+    if (!cleaned) {
+      state.sourceMeta = { exists: false, file_name: "", size_bytes: 0 };
+      renderLaunchSourceStatus();
+    }
+    persistLaunchPreset();
+  }
+
+  $("launchSourcePath").addEventListener("blur", commitLaunchSourcePath);
+  $("launchSourcePath").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitLaunchSourcePath();
+    }
+  });
+
+  $("btnPickSourceFile").addEventListener("click", async function () {
+    const btn = $("btnPickSourceFile");
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "选择中...";
+    try {
+      const res = await callTool("app_launch", { action: "pick_file" }, 300000);
+      if (res && res.canceled) {
+        if (res.error) {
+          showToast("打开文件选择框失败: " + res.error, "danger");
+        }
+        return;
+      }
+      if (res && res.preset) {
+        state.preset = {
+          global_guide_ids: Array.isArray(res.preset.global_guide_ids) ? res.preset.global_guide_ids : [],
+          project_id: res.preset.project_id || "",
+          supplementary_guide: res.preset.supplementary_guide || "",
+          source_path: res.preset.source_path || "",
+          auto_extract: !!res.preset.auto_extract
+        };
+        state.sourceMeta = {
+          exists: !!res.exists,
+          file_name: res.file_name || extractBaseName(state.preset.source_path),
+          size_bytes: Number(res.size_bytes || 0)
+        };
+        renderLaunchConfig();
+        syncPingLoop(true);
+        showToast("已选择待翻文件: " + (state.sourceMeta.file_name || state.preset.source_path), "success");
+      }
+    } catch (err) {
+      showToast("选择文件失败: " + err.message, "danger");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  });
+
+  $("launchGlobalChecklist").addEventListener("change", function (e) {
+    if (!e.target || !e.target.classList.contains("launch-guide-chk")) return;
+    const gid = e.target.value;
+    const list = (state.preset.global_guide_ids || []).slice();
+    const idx = list.indexOf(gid);
+    if (e.target.checked && idx === -1) list.push(gid);
+    if (!e.target.checked && idx !== -1) list.splice(idx, 1);
+    state.preset.global_guide_ids = list;
+    const itemLabel = e.target.closest(".check-item");
+    if (itemLabel) itemLabel.classList.toggle("is-selected", !!e.target.checked);
+    $("launchGlobalCount").textContent = "已选 " + list.length + " 项";
+    persistLaunchPreset();
+  });
+
+  $("launchProjectSelect").addEventListener("change", function (e) {
+    state.preset.project_id = e.target.value;
+    e.target.classList.toggle("is-selected", !!e.target.value);
+    persistLaunchPreset();
+  });
+
+  $("launchSupplementary").addEventListener("input", function (e) {
+    state.preset.supplementary_guide = e.target.value;
+    schedulePersistLaunchPreset();
+  });
+
+  $("launchAutoExtract").addEventListener("change", function (e) {
+    state.preset.auto_extract = !!e.target.checked;
+    persistLaunchPreset();
+  });
+
+  $("btnClearLaunch").addEventListener("click", async function () {
+    try {
+      const res = await callTool("app_launch", { action: "clear" });
+      state.preset = res.preset || {
+        global_guide_ids: [],
+        project_id: "",
+        supplementary_guide: "",
+        source_path: "",
+        auto_extract: false
+      };
+      state.sourceMeta = { exists: false, file_name: "", size_bytes: 0 };
+      renderLaunchConfig();
+      syncPingLoop(false);
+      showToast("已清空开局预设选择", "success");
+    } catch (err) {
+      showToast("清空失败: " + err.message, "danger");
+    }
+  });
+
+  $("btnCopyLaunch").addEventListener("click", async function () {
+    try {
+      const includeGlossary = $("chkCopyWithGlossary").checked;
+      const res = await callTool("app_launch", {
+        action: "compose",
+        preset: state.preset,
+        include_glossary: includeGlossary
+      });
+      if (!res.text || !res.text.trim()) {
+        showToast("当前未选择任何规范或补充内容", "danger");
+        return;
+      }
+      await copyTextWithFallback(res.text, "已复制规范文本 (" + res.chars + " 字)");
+    } catch (err) {
+      showToast("复制规范失败: " + err.message, "danger");
+    }
+  });
+
+  // Job selection & Abnormal chunk cards
+  $("jobSelect").addEventListener("change", async function (e) {
+    state.currentJobId = e.target.value;
+    state.launchUserToggled = false;
+    await loadJobDetail();
+  });
+
+  $("abnormalCardsList").addEventListener("click", async function (e) {
+    const target = e.target;
+    if (!target || !target.dataset) return;
+    const cid = target.dataset.cid;
+    if (!cid || !state.currentJobId) return;
+
+    if (target.classList.contains("card-mark-retry-btn")) {
+      try {
+        const res = await callTool("app_jobs", {
+          action: "mark_retry",
+          project_id: state.currentJobId,
+          chunk_ids: [cid]
+        });
+        await loadJobDetail();
+        if (res.command) {
+          await copyTextWithFallback(res.command, "已标记待重翻并复制口令: " + res.command);
+        } else {
+          showToast("已标记为待重翻", "success");
+        }
+      } catch (err) {
+        showToast("标记重翻失败: " + err.message, "danger");
+      }
+    } else if (target.classList.contains("card-ext-btn")) {
+      const apiId = $("extApiSelect").value;
+      if (!apiId) {
+        showToast("请先在「外部 API」中配置节点", "danger");
+        return;
+      }
+      try {
+        const res = await callTool("app_jobs", {
+          action: "ext_translate",
+          project_id: state.currentJobId,
+          chunk_ids: [cid],
+          api_profile_id: apiId
+        });
+        if (res.task_id) startPollingExternalTask(res.task_id);
+      } catch (err) {
+        showToast("启动外部补翻失败: " + err.message, "danger");
+      }
+    }
+  });
+
+  $("btnMarkAllRetry").addEventListener("click", async function () {
+    if (!state.currentJobId) return;
+    try {
+      const res = await callTool("app_jobs", {
+        action: "mark_retry",
+        project_id: state.currentJobId,
+        mark_all_abnormal: true
+      });
+      await loadJobDetail();
+      if (res.command) {
+        await copyTextWithFallback(res.command, "已标记全部异常切片并复制口令: " + res.command);
+      } else {
+        showToast("无异常切片可标记", "info");
+      }
+    } catch (err) {
+      showToast("批量标记重翻失败: " + err.message, "danger");
+    }
+  });
+
+  $("btnExtAllAbnormal").addEventListener("click", async function () {
+    if (!state.currentJobId) return;
+    const abnormalIds = getAbnormalChunks().map(function (c) { return c.chunk_id; });
+    if (!abnormalIds.length) {
+      showToast("暂无异常切片", "info");
+      return;
+    }
+    const apiId = $("extApiSelect").value;
+    if (!apiId) {
+      showToast("请先在「外部 API」中配置节点", "danger");
+      return;
+    }
+    try {
+      const res = await callTool("app_jobs", {
+        action: "ext_translate",
+        project_id: state.currentJobId,
+        chunk_ids: abnormalIds,
+        api_profile_id: apiId
+      });
+      if (res.task_id) startPollingExternalTask(res.task_id);
+    } catch (err) {
+      showToast("启动批量外部补翻失败: " + err.message, "danger");
+    }
+  });
+
+  // Export & Import Fixes
+  $("btnExport").addEventListener("click", async function () {
+    if (!state.currentJobId) return;
+    try {
+      const args = {
+        action: "export",
+        project_id: state.currentJobId,
+        include_anchors: $("exportAnchorsChk").checked
+      };
+      const outPath = $("exportPathInput").value.trim();
+      if (outPath) args.output_path = outPath;
+      const res = await callTool("app_jobs", args);
+      showToast("导出成功: " + (res.output_path || ""), "success");
+    } catch (err) {
+      showToast("导出失败: " + err.message, "danger");
+    }
+  });
+
+  $("btnImportFixes").addEventListener("click", async function () {
+    if (!state.currentJobId) return;
+    const fp = $("importFixPathInput").value.trim();
+    if (!fp) {
+      showToast("请输入手改后的文件路径", "danger");
+      return;
+    }
+    try {
+      const res = await callTool("app_jobs", {
+        action: "import_fixes",
+        project_id: state.currentJobId,
+        file_path: fp
+      });
+      showToast("回导完成，更新切片: " + (res.total_updated || 0), "success");
+      await loadJobDetail();
+    } catch (err) {
+      showToast("回导失败: " + err.message, "danger");
+    }
+  });
+
+  // Tab 2: Global Guides CRUD Modal
+  $("btnNewGuide").addEventListener("click", function () {
+    $("guideModalTitle").textContent = "新增全局规范";
+    $("editGuideId").value = "";
+    $("editGuideName").value = "";
+    $("editGuideSummary").value = "";
+    $("editGuideContent").value = "";
+    openOverlay("guideOverlay");
+  });
+
+  $("guidesList").addEventListener("click", async function (e) {
+    const target = e.target;
+    if (!target || !target.dataset) return;
+    const id = target.dataset.id;
+    if (!id) return;
+
+    if (target.classList.contains("guide-edit-btn")) {
+      try {
+        const res = await callTool("app_guides", { action: "get", guide_id: id });
+        const g = res.guide || {};
+        $("guideModalTitle").textContent = "编辑全局规范: " + (g.name || g.id);
+        $("editGuideId").value = g.id || "";
+        $("editGuideName").value = g.name || "";
+        $("editGuideSummary").value = g.summary || "";
+        $("editGuideContent").value = g.content || "";
+        openOverlay("guideOverlay");
+      } catch (err) {
+        showToast("加载规范失败: " + err.message, "danger");
+      }
+    } else if (target.classList.contains("guide-del-btn")) {
+      try {
+        await callTool("app_guides", { action: "delete", guide_id: id });
+        showToast("已删除全局规范", "success");
+        await Promise.all([loadGuides(), loadLaunchPreset()]);
+      } catch (err) {
+        showToast("删除失败: " + err.message, "danger");
+      }
+    }
+  });
+
+  $("btnSaveGuideModal").addEventListener("click", async function () {
+    const guide = {
+      id: $("editGuideId").value.trim(),
+      name: $("editGuideName").value.trim(),
+      summary: $("editGuideSummary").value.trim(),
+      content: $("editGuideContent").value
+    };
+    if (!guide.name || !guide.content.trim()) {
+      showToast("请填写规范名称与正文内容", "danger");
+      return;
+    }
+    try {
+      await callTool("app_guides", { action: "save", guide: guide });
+      closeOverlay("guideOverlay");
+      showToast("全局规范已保存", "success");
+      await loadGuides();
+    } catch (err) {
+      showToast("保存失败: " + err.message, "danger");
+    }
+  });
+
+  // Tab 3: Work Projects & Glossary Modal
+  function switchProjSubtab(sub) {
+    document.querySelectorAll(".subtab-btn").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-subtab") === sub);
+    });
+    document.querySelectorAll(".subtab-pane").forEach(function (p) {
+      p.classList.toggle("active", p.id === "projSubtab-" + sub);
+    });
+  }
+
+  $("btnNewProject").addEventListener("click", function () {
+    $("projectModalTitle").textContent = "新增作品档案";
+    $("editProjId").value = "";
+    $("editProjName").value = "";
+    $("editProjSummary").value = "";
+    $("editProjGuide").value = "";
+    $("projGlossImportInput").value = "";
+    state.editingProjectGlossary = [];
+    renderEditingProjectGlossary();
+    switchProjSubtab("guide");
+    openOverlay("projectOverlay");
+  });
+
+  $("projectsList").addEventListener("click", async function (e) {
+    const target = e.target;
+    if (!target || !target.dataset) return;
+    const id = target.dataset.id;
+    if (!id) return;
+
+    if (target.classList.contains("proj-edit-btn")) {
+      try {
+        const res = await callTool("app_projects", { action: "get", project_id: id });
+        const p = res.project || {};
+        $("projectModalTitle").textContent = "作品档案: " + (p.name || p.id);
+        $("editProjId").value = p.id || "";
+        $("editProjName").value = p.name || "";
+        $("editProjSummary").value = p.summary || "";
+        $("editProjGuide").value = p.style_guide_md || "";
+        $("projGlossImportInput").value = "";
+        state.editingProjectGlossary = Array.isArray(p.glossary) ? p.glossary.slice() : [];
+        renderEditingProjectGlossary();
+        switchProjSubtab("guide");
+        openOverlay("projectOverlay");
+      } catch (err) {
+        showToast("加载作品档案失败: " + err.message, "danger");
+      }
+    } else if (target.classList.contains("proj-del-btn")) {
+      try {
+        await callTool("app_projects", { action: "delete", project_id: id });
+        showToast("已删除作品档案", "success");
+        await Promise.all([loadProjects(), loadLaunchPreset()]);
+      } catch (err) {
+        showToast("删除作品失败: " + err.message, "danger");
+      }
+    }
+  });
+
+  $("btnAddGlossRow").addEventListener("click", function () {
+    const src = $("addGlossSrc").value.trim();
+    const dst = $("addGlossDst").value.trim();
+    const info = $("addGlossInfo").value.trim();
+    if (!src) {
+      showToast("请填写原文 (src)", "danger");
+      return;
+    }
+    const existingIdx = state.editingProjectGlossary.findIndex(function (g) {
+      return g.src === src && !g.regex && !g.case_sensitive;
+    });
+    const entry = { src: src, dst: dst, info: info, regex: false, case_sensitive: false };
+    if (existingIdx >= 0) state.editingProjectGlossary[existingIdx] = entry;
+    else state.editingProjectGlossary.push(entry);
+    $("addGlossSrc").value = "";
+    $("addGlossDst").value = "";
+    $("addGlossInfo").value = "";
+    renderEditingProjectGlossary();
+  });
+
+  $("projGlossaryList").addEventListener("click", function (e) {
+    if (e.target && e.target.classList.contains("gloss-rm-btn")) {
+      const idx = Number(e.target.dataset.idx);
+      if (!isNaN(idx) && idx >= 0 && idx < state.editingProjectGlossary.length) {
+        state.editingProjectGlossary.splice(idx, 1);
+        renderEditingProjectGlossary();
+      }
+    }
+  });
+
+  $("btnImportProjGloss").addEventListener("click", async function () {
+    const raw = $("projGlossImportInput").value.trim();
+    if (!raw) {
+      showToast("请先粘贴词库内容", "danger");
+      return;
+    }
+    let projId = $("editProjId").value.trim();
+    if (!projId) {
+      const name = $("editProjName").value.trim();
+      if (!name) {
+        showToast("请先填写作品名称再导入词库", "danger");
+        return;
+      }
+      const created = await callTool("app_projects", {
+        action: "save",
+        project: {
+          name: name,
+          summary: $("editProjSummary").value.trim(),
+          style_guide_md: $("editProjGuide").value,
+          glossary: state.editingProjectGlossary
+        }
+      });
+      projId = created.project.id;
+      $("editProjId").value = projId;
+    }
+    try {
+      const res = await callTool("app_projects", {
+        action: "import_glossary",
+        project_id: projId,
+        raw_content: raw,
+        format_hint: $("projGlossFormat").value
+      });
+      state.editingProjectGlossary = Array.isArray(res.glossary) ? res.glossary : [];
+      $("projGlossImportInput").value = "";
+      renderEditingProjectGlossary();
+      showToast("词库导入成功：新增 " + (res.added || 0) + "，更新 " + (res.updated || 0), "success");
+      await loadProjects();
+    } catch (err) {
+      showToast("导入词库失败: " + err.message, "danger");
+    }
+  });
+
+  $("btnSaveProjectModal").addEventListener("click", async function () {
+    const name = $("editProjName").value.trim();
+    if (!name) {
+      showToast("请填写作品名称", "danger");
+      return;
+    }
+    try {
+      await callTool("app_projects", {
+        action: "save",
+        project: {
+          id: $("editProjId").value.trim(),
+          name: name,
+          summary: $("editProjSummary").value.trim(),
+          style_guide_md: $("editProjGuide").value,
+          glossary: state.editingProjectGlossary
+        }
+      });
+      closeOverlay("projectOverlay");
+      showToast("作品档案已保存", "success");
+      await loadProjects();
+    } catch (err) {
+      showToast("保存作品档案失败: " + err.message, "danger");
+    }
+  });
+
+  // Tab 4: External API Modal
+  function openApiModal(a) {
+    $("apiModalTitle").textContent = a ? ("编辑节点: " + (a.name || a.id)) : "新增 API 节点";
+    $("apiId").value = a ? (a.id || "") : "";
+    $("apiName").value = a ? (a.name || "") : "";
+    $("apiBaseUrl").value = a ? (a.base_url || "") : "";
+    $("apiModel").value = a ? (a.model || "") : "";
+    $("apiKey").value = a ? (a.api_key || "") : "";
+    $("apiTimeout").value = a && a.timeout_sec ? a.timeout_sec : 90;
+    $("apiTemp").value = a && typeof a.temperature === "number" ? a.temperature : 0.3;
+    $("apiDefault").checked = !!(a && a.is_default);
+    $("apiTestResult").textContent = "";
+    openOverlay("apiOverlay");
+  }
+
+  function readApiModal() {
+    return {
+      id: $("apiId").value.trim(),
+      name: $("apiName").value.trim(),
+      protocol: "openai_compatible",
+      base_url: $("apiBaseUrl").value.trim(),
+      model: $("apiModel").value.trim(),
+      api_key: $("apiKey").value,
+      timeout_sec: Number($("apiTimeout").value) || 90,
+      temperature: Number($("apiTemp").value) || 0.3,
+      is_default: $("apiDefault").checked
+    };
+  }
+
+  $("btnNewApi").addEventListener("click", function () { openApiModal(null); });
+
+  $("btnToggleKey").addEventListener("click", function () {
+    const inp = $("apiKey");
+    const isPwd = inp.type === "password";
+    inp.type = isPwd ? "text" : "password";
+    $("btnToggleKey").textContent = isPwd ? "隐藏" : "显示";
+  });
+
+  $("apisList").addEventListener("click", async function (e) {
+    const target = e.target;
+    if (!target || !target.dataset) return;
+    const id = target.dataset.id;
+    if (!id) return;
+    if (target.classList.contains("api-edit-btn")) {
+      const found = state.apis.find(function (a) { return a.id === id; });
+      if (found) openApiModal(found);
+    } else if (target.classList.contains("api-del-btn")) {
+      try {
+        await callTool("app_apis", { action: "delete", profile_id: id });
+        showToast("已删除 API 节点", "success");
+        await loadApis();
+      } catch (err) {
+        showToast("删除失败: " + err.message, "danger");
+      }
+    }
+  });
+
+  $("btnTestApi").addEventListener("click", async function () {
+    const profile = readApiModal();
+    if (!profile.base_url || !profile.model) {
+      showToast("请先填写 Base URL 和模型名称", "danger");
+      return;
+    }
+    $("apiTestResult").textContent = "测试连通中 (最多 15s)...";
+    try {
+      const res = await callTool("app_apis", {
+        action: "test",
+        profile_payload: profile,
+        timeout_sec: 15
+      }, 20000);
+      if (res.ok) {
+        $("apiTestResult").textContent = "连通成功 (" + (res.latency_ms || 0) + "ms): " + (res.reply_preview || "OK");
+        showToast("外部 API 连通正常", "success");
+      } else {
+        $("apiTestResult").textContent = "连通失败: " + (res.error || "未知错误");
+        showToast("连通失败: " + (res.error || ""), "danger");
+      }
+    } catch (err) {
+      $("apiTestResult").textContent = "测试异常: " + err.message;
+      showToast("测试异常: " + err.message, "danger");
+    }
+  });
+
+  $("btnSaveApiModal").addEventListener("click", async function () {
+    const profile = readApiModal();
+    if (!profile.base_url || !profile.model) {
+      showToast("请填写 Base URL 和模型名称", "danger");
+      return;
+    }
+    try {
+      await callTool("app_apis", { action: "save", profile: profile });
+      closeOverlay("apiOverlay");
+      showToast("外部 API 配置已保存", "success");
+      await loadApis();
+    } catch (err) {
+      showToast("保存失败: " + err.message, "danger");
+    }
+  });
+
+  // =========================================================================
+  // 7.5 History Jobs & Cache Archive Secondary View
+  // =========================================================================
+  let archiveConfirmTimers = {};
+
+  function formatShortTime(ts) {
+    if (!ts) return "-";
+    const d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) return "-";
+    const pad = function (n) { return n < 10 ? "0" + n : String(n); };
+    return (d.getMonth() + 1) + "/" + d.getDate() + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  function stageDisplayInfo(job) {
+    const abn = Number(job.abnormal_count || 0);
+    const st = String(job.stage || "init");
+    if (abn > 0) {
+      return { cls: "state-abnormal", badgeCls: "badge-danger", label: st === "completed" ? "含异常" : "有异常" };
+    }
+    if (st === "completed") {
+      return { cls: "state-done", badgeCls: "badge-success", label: "已完成" };
+    }
+    if (st === "piloting" || st === "pilot_approved") {
+      return { cls: "state-active", badgeCls: "badge-info", label: "试翻中" };
+    }
+    if (st === "running" || st === "translating") {
+      return { cls: "state-active", badgeCls: "badge-info", label: "翻译中" };
+    }
+    return { cls: "state-active", badgeCls: "badge-info", label: "已初始化" };
+  }
+
+  function renderArchiveJobs() {
+    const grid = $("archiveJobsGrid");
+    if (!grid) return;
+    const kw = ($("archiveSearchInput") ? $("archiveSearchInput").value : "").trim().toLowerCase();
+    const filtered = state.jobs.filter(function (j) {
+      if (!kw) return true;
+      const hay = [
+        j.file_name || "",
+        j.project_id || "",
+        j.work_project_name || ""
+      ].join(" ").toLowerCase();
+      return hay.indexOf(kw) !== -1;
+    });
+
+    if (!filtered.length) {
+      grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;">' +
+        (state.jobs.length ? "没有匹配筛选条件的任务缓存" : "暂无历史任务缓存") +
+        "</div>";
+      return;
+    }
+
+    grid.innerHTML = filtered.map(function (j) {
+      const info = stageDisplayInfo(j);
+      const abn = Number(j.abnormal_count || 0);
+      const done = Number(j.done_count || 0);
+      const total = Number(j.total_chunks || 0);
+      const pct = total > 0 ? Math.min(100, Math.round((done * 100) / total)) : Number(j.progress_pct || 0);
+      const fname = j.file_name || j.project_id;
+      const workTag = j.work_project_name
+        ? '<span class="badge">' + escapeHtml(j.work_project_name) + "</span>"
+        : "";
+      const abnBadge = abn > 0
+        ? '<span class="badge badge-danger">异常 ' + abn + "</span>"
+        : "";
+      const exportTag = j.has_export
+        ? '<span class="badge badge-success">含译文</span>'
+        : '<span class="muted">未导出</span>';
+
+      return (
+        '<div class="job-card ' + info.cls + '" data-job-id="' + escapeHtml(j.project_id) + '">' +
+          '<div class="job-card-head">' +
+            '<div class="row" style="gap:5px;min-width:0;">' +
+              '<span class="badge ' + info.badgeCls + '">' + escapeHtml(info.label) + "</span>" +
+              abnBadge +
+            "</div>" +
+            '<div class="row" style="gap:4px;flex-shrink:0;">' +
+              '<button type="button" class="btn btn-sm job-open-btn" data-id="' + escapeHtml(j.project_id) + '">打开目录</button>' +
+              '<span class="inline-confirm-group job-del-wrap" data-id="' + escapeHtml(j.project_id) + '">' +
+                '<button type="button" class="btn btn-sm btn-danger job-del-btn" data-id="' + escapeHtml(j.project_id) + '">删除</button>' +
+              "</span>" +
+            "</div>" +
+          "</div>" +
+          '<div class="job-card-body">' +
+            '<div class="job-filename" title="' + escapeHtml(fname) + '">' + escapeHtml(fname) + "</div>" +
+            '<div class="job-meta-sub">' +
+              '<span style="font-family:var(--font-mono);">' + escapeHtml(j.project_id) + "</span>" +
+              workTag +
+            "</div>" +
+            '<div class="job-progress-box">' +
+              '<div class="row-between" style="font-size:11px;">' +
+                "<span>" + done + " / " + total + " 片 · " + Number(j.total_chars || 0).toLocaleString() + " 字</span>" +
+                "<strong>" + pct + "%</strong>" +
+              "</div>" +
+              '<div class="job-progress-bar-bg"><div class="job-progress-bar-fill" style="width:' + pct + '%;"></div></div>' +
+            "</div>" +
+          "</div>" +
+          '<div class="job-card-foot">' +
+            "<span>" + escapeHtml(formatFileSize(j.cache_size_bytes || 0)) + "</span>" +
+            exportTag +
+            "<span>" + escapeHtml(formatShortTime(j.updated_at)) + "</span>" +
+          "</div>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  function resetClearAllBtn() {
+    if (archiveConfirmTimers.__all__) {
+      clearTimeout(archiveConfirmTimers.__all__);
+      delete archiveConfirmTimers.__all__;
+    }
+    const wrap = $("archiveClearAllWrap");
+    if (wrap) {
+      wrap.innerHTML = '<button type="button" id="btnArchiveClearAll" class="btn btn-sm btn-danger">清空全部</button>';
+    }
+  }
+
+  function openJobsArchiveView() {
+    const tabsEl = document.querySelector(".tabs");
+    const mainEl = document.querySelector("main.main");
+    if (tabsEl) tabsEl.style.display = "none";
+    if (mainEl) mainEl.style.display = "none";
+    $("jobsArchiveView").classList.add("active");
+    resetClearAllBtn();
+    if (bridgeConnected) {
+      loadJobs().catch(function (err) {
+        showToast("加载历史任务失败: " + err.message, "danger");
+      });
+    } else {
+      renderArchiveJobs();
+    }
+  }
+
+  function closeJobsArchiveView() {
+    $("jobsArchiveView").classList.remove("active");
+    const tabsEl = document.querySelector(".tabs");
+    const mainEl = document.querySelector("main.main");
+    if (tabsEl) tabsEl.style.display = "";
+    if (mainEl) mainEl.style.display = "";
+    resetClearAllBtn();
+  }
+
+  $("btnOpenJobsArchiveCard").addEventListener("click", openJobsArchiveView);
+  $("btnOpenJobsArchiveCard").addEventListener("keydown", function (e) {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openJobsArchiveView();
+    }
+  });
+  $("btnArchiveBack").addEventListener("click", closeJobsArchiveView);
+  $("archiveSearchInput").addEventListener("input", renderArchiveJobs);
+
+  $("btnArchiveOpenRoot").addEventListener("click", async function () {
+    try {
+      await callTool("app_jobs", { action: "open_job_dir", open_root: true });
+      showToast("已打开任务缓存总目录", "success");
+    } catch (err) {
+      showToast("打开目录失败: " + err.message, "danger");
+    }
+  });
+
+  $("archiveClearAllWrap").addEventListener("click", async function (e) {
+    const target = e.target;
+    if (!target) return;
+    if (target.id === "btnArchiveClearAll") {
+      if (!state.jobs.length) {
+        showToast("当前没有可清空的任务缓存", "info");
+        return;
+      }
+      $("archiveClearAllWrap").innerHTML =
+        '<button type="button" id="btnArchiveClearConfirm" class="btn btn-sm btn-danger">确认清空</button>' +
+        '<button type="button" id="btnArchiveClearCancel" class="btn btn-sm">取消</button>';
+      if (archiveConfirmTimers.__all__) clearTimeout(archiveConfirmTimers.__all__);
+      archiveConfirmTimers.__all__ = setTimeout(resetClearAllBtn, 5000);
+    } else if (target.id === "btnArchiveClearCancel") {
+      resetClearAllBtn();
+    } else if (target.id === "btnArchiveClearConfirm") {
+      resetClearAllBtn();
+      try {
+        const res = await callTool("app_jobs", { action: "delete_job", delete_all: true });
+        state.currentJobId = "";
+        state.jobDetail = null;
+        syncJobsUI(res && res.jobs ? res.jobs : []);
+        showToast("已清空全部任务缓存（共 " + Number((res && res.deleted_count) || 0) + " 个）", "success");
+      } catch (err) {
+        showToast("清空失败: " + err.message, "danger");
+      }
+    }
+  });
+
+  $("archiveJobsGrid").addEventListener("click", async function (e) {
+    const target = e.target;
+    if (!target || !target.dataset) return;
+    const id = target.dataset.id;
+    if (!id) return;
+
+    if (target.classList.contains("job-open-btn")) {
+      try {
+        await callTool("app_jobs", { action: "open_job_dir", project_id: id });
+        showToast("已打开目录: " + id, "success");
+      } catch (err) {
+        showToast("打开目录失败: " + err.message, "danger");
+      }
+      return;
+    }
+
+    if (target.classList.contains("job-del-btn")) {
+      const wrap = target.closest(".job-del-wrap");
+      if (!wrap) return;
+      wrap.innerHTML =
+        '<button type="button" class="btn btn-sm btn-danger job-del-confirm-btn" data-id="' + escapeHtml(id) + '">确认删除</button>' +
+        '<button type="button" class="btn btn-sm job-del-cancel-btn" data-id="' + escapeHtml(id) + '">取消</button>';
+      if (archiveConfirmTimers[id]) clearTimeout(archiveConfirmTimers[id]);
+      archiveConfirmTimers[id] = setTimeout(function () {
+        delete archiveConfirmTimers[id];
+        if (wrap.isConnected) {
+          wrap.innerHTML = '<button type="button" class="btn btn-sm btn-danger job-del-btn" data-id="' + escapeHtml(id) + '">删除</button>';
+        }
+      }, 5000);
+      return;
+    }
+
+    if (target.classList.contains("job-del-cancel-btn")) {
+      if (archiveConfirmTimers[id]) {
+        clearTimeout(archiveConfirmTimers[id]);
+        delete archiveConfirmTimers[id];
+      }
+      const wrap = target.closest(".job-del-wrap");
+      if (wrap) {
+        wrap.innerHTML = '<button type="button" class="btn btn-sm btn-danger job-del-btn" data-id="' + escapeHtml(id) + '">删除</button>';
+      }
+      return;
+    }
+
+    if (target.classList.contains("job-del-confirm-btn")) {
+      if (archiveConfirmTimers[id]) {
+        clearTimeout(archiveConfirmTimers[id]);
+        delete archiveConfirmTimers[id];
+      }
+      try {
+        const deletedWasCurrent = state.currentJobId === id;
+        const res = await callTool("app_jobs", { action: "delete_job", project_id: id });
+        if (deletedWasCurrent) {
+          state.currentJobId = "";
+          state.jobDetail = null;
+        }
+        syncJobsUI(res && res.jobs ? res.jobs : []);
+        if (state.currentJobId) {
+          await loadJobDetail();
+        } else {
+          renderAbnormalSection();
+        }
+        showToast("已删除任务缓存: " + id, "success");
+      } catch (err) {
+        showToast("删除失败: " + err.message, "danger");
+      }
+    }
+  });
+
+  // =========================================================================
+  // 8. Bootstrap Handshake
+  // =========================================================================
+  async function init() {
+    try {
+      const res = await sendRequest("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "antigravity-translate-helper-ui", version: "2.0.0" },
+        appCapabilities: {}
+      }, 8000);
+      bridgeConnected = true;
+      setConnStatus(true, "已连接");
+      if (res && res.hostContext) applyHostContext(res.hostContext);
+      sendNotification("ui/notifications/initialized", {});
+      await refreshAll();
+    } catch (err) {
+      bridgeConnected = false;
+      setConnStatus(false, "离线预览");
+      showToast("未检测到 MCP App 宿主环境: " + err.message, "info");
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

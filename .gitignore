@@ -1,0 +1,21 @@
+# Runtime plugin data (API keys, local configs, job caches, style guides)
+PLUGIN_DATA/
+
+# Handoff & local agent artifacts
+.handoff/
+
+# Python caches & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+*.tmp

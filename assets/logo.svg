@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="trGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#trGrad)"/>
+  <rect x="19" y="19" width="90" height="90" rx="17" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="2.5"/>
+  <!-- Minimalist bold "文" (top-left) -->
+  <path d="M47 30 L47 38 M29 42 L65 42 M56 42 C53 56, 44 66, 31 73 M39 48 C45 58, 53 66, 62 72" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Minimalist bold "A" (bottom-right) -->
+  <path d="M65 96 L81.5 57 L98 96 M71 84 L92 84" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Subtle mint swap-direction accents -->
+  <path d="M77 35 C87 35, 94 41, 95 49" fill="none" stroke="#a7f3d0" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M51 94 C41 94, 34 88, 33 80" fill="none" stroke="#a7f3d0" stroke-width="5.5" stroke-linecap="round"/>
+</svg>

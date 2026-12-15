@@ -1,10 +1,11 @@
 {
   "mcpServers": {
     "tr": {
-      "command": "${PLUGIN_ROOT}\\scripts\\run_python.cmd",
+      "command": "cmd",
       "args": [
-        "-X",
-        "utf8",
+        "/d",
+        "/c",
+        "${PLUGIN_ROOT}\\scripts\\run_python.cmd",
         "-u",
         "${PLUGIN_ROOT}\\mcp_server.py",
         "--plugin-root",

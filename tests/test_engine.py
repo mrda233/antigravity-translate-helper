@@ -1182,11 +1182,12 @@ class TestDualLayerPresetsAndGlossarySync(unittest.TestCase):
         p1 = self.engine.pilot_step("job_pslim", chunk_id=p0["chunk_id"], translated_text=long_tr0, count=2)
         self.assertNotIn("style_guide_md", p1)
         self.assertLessEqual(len(p1.get("prev_context", "")), 300)
+        self.assertTrue(p1.get("matched_glossary"))
         for item in p1.get("matched_glossary", []):
-            self.assertNotIn("regex", item)
-            self.assertNotIn("case_sensitive", item)
-            if item["src"] == "お兄ちゃん":
-                self.assertNotIn("info", item)
+            self.assertIsInstance(item, str)
+            self.assertIn("=>", item)
+            if item.startswith("お兄ちゃん=>"):
+                self.assertNotIn("(", item)
 
         # Reset pilot with chunk_id=None and with empty string "" -> both must include style_guide_md & path
         r_reset_none = self.engine.pilot_step("job_pslim", count=2, reset=True)
@@ -2829,7 +2830,7 @@ class TestGlobalStyleGuideGlossary(unittest.TestCase):
 
         # Agent mode: pilot_step immediately receives merged glossary matches
         pilot = self.engine.pilot_step("job_layered", count=1)
-        matched_srcs = {m["src"] for m in pilot.get("matched_glossary", [])}
+        matched_srcs = {m.split("=>", 1)[0] for m in pilot.get("matched_glossary", [])}
         self.assertIn("先輩", matched_srcs)
         self.assertIn("先生", matched_srcs)
 
@@ -4217,6 +4218,267 @@ class TestEpochStoryStateAndFlywheel(unittest.TestCase):
         self.assertNotIn("backfill", cp_b_end["flywheel"])
         rounds_b = cp_b_end["flywheel"]["lanes"][0]["rounds"]
         self.assertEqual([r["status"] for r in rounds_b], ["summarized", "summarized", "tail_no_reset"])
+
+
+class TestJobModeAndMutualExclusion(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = _ThreadingHTTPServer(("127.0.0.1", 0), _ProgrammableOpenAIHandler)
+        cls.port = cls.server.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}/v1"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.engine = TranslatorEngine(data_dir=self.root / "PLUGIN_DATA")
+        self.engine._retry_base_delay = 0.05
+        _ProgrammableOpenAIHandler.captured = []
+        _ProgrammableOpenAIHandler.handler_fn = None
+        self.engine.save_api_config(
+            {
+                "id": "main_api",
+                "name": "Main API",
+                "base_url": self.base_url,
+                "model": "main-model",
+                "api_key": "MAIN_KEY",
+                "timeout_sec": 30,
+                "is_default": True,
+            }
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_file(self, name: str, count: int = 3) -> Path:
+        p = self.root / name
+        blocks = [f"【キャラA】\n「これは第{i}段のテスト台詞です。" + ("物語が続く。" * 15) + "」" for i in range(count)]
+        p.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
+        return p
+
+    def test_job_mode_creation_inference_and_preservation(self):
+        src_a = self._make_file("agent_story.txt", count=2)
+        src_e = self._make_file("ext_story.txt", count=2)
+
+        # 1. init_sample defaults to job_mode="agent"
+        res_a = self.engine.init_sample(
+            source_path=str(src_a),
+            project_id="job_agent_def",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=180,
+            max_chars=300,
+        )
+        self.assertEqual(res_a["job_mode"], "agent")
+        cp_a = translator_engine.read_json(self.engine._paths("job_agent_def")["checkpoint"])
+        self.assertEqual(cp_a["job_mode"], "agent")
+
+        # 2. start_new_external_job writes job_mode="external"
+        _ProgrammableOpenAIHandler.handler_fn = lambda _p, _a, _b: "【角色A】\n「这是第0段测试台词。故事继续下去。」" * 3
+        res_e = self.engine.start_new_external_job(
+            source_path=str(src_e),
+            project_id="job_ext_new",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=180,
+            max_chars=300,
+            api_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            use_exemplar=False,
+        )
+        self.assertTrue(res_e["ok"])
+        self.assertEqual(res_e["job_mode"], "external")
+        self.engine.wait_external_task(res_e["task_id"], timeout=5.0)
+        cp_e = translator_engine.read_json(self.engine._paths("job_ext_new")["checkpoint"])
+        self.assertEqual(cp_e["job_mode"], "external")
+
+        # 3. External fallback on an "agent" job preserves job_mode="agent"
+        fb = self.engine.start_external_translate(
+            project_id="job_agent_def",
+            chunk_ids=["0"],
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+        )
+        self.engine.wait_external_task(fb["task_id"], timeout=5.0)
+        cp_a_after = translator_engine.read_json(self.engine._paths("job_agent_def")["checkpoint"])
+        self.assertEqual(cp_a_after["job_mode"], "agent")
+        self.assertEqual(self.engine.get_job_detail("job_agent_def")["job_mode"], "agent")
+
+        # 4. Legacy saves without job_mode infer accurately
+        for legacy_id, mutator, expected in [
+            ("leg_agent", lambda cp: cp.pop("job_mode", None), "agent"),
+            ("leg_fw", lambda cp: (cp.pop("job_mode", None), cp.__setitem__("flywheel", {"lanes": []})), "external"),
+            ("leg_ex", lambda cp: (cp.pop("job_mode", None), cp.__setitem__("exemplar_chunk_id", "0")), "external"),
+            (
+                "leg_done_ext",
+                lambda cp: (cp.pop("job_mode", None), cp["chunks"]["0"].__setitem__("status", "done_external")),
+                "external",
+            ),
+            (
+                "leg_prov_ext",
+                lambda cp: (cp.pop("job_mode", None), cp["chunks"]["0"].__setitem__("provider", "external:main")),
+                "external",
+            ),
+        ]:
+            src_l = self._make_file(f"{legacy_id}.txt", count=1)
+            self.engine.init_sample(
+                source_path=str(src_l),
+                project_id=legacy_id,
+                guide_text="# 规范\n自然翻译。",
+            )
+            cp_path = self.engine._paths(legacy_id)["checkpoint"]
+            cp_l = translator_engine.read_json(cp_path)
+            mutator(cp_l)
+            translator_engine.atomic_write_json(cp_path, cp_l)
+            self.assertEqual(self.engine.get_status(legacy_id, heal_stalled=False)["job_mode"], expected)
+            self.assertEqual(self.engine.get_job_detail(legacy_id)["job_mode"], expected)
+
+        jobs_map = {j["project_id"]: j for j in self.engine.list_jobs()}
+        self.assertEqual(jobs_map["job_agent_def"]["job_mode"], "agent")
+        self.assertEqual(jobs_map["job_ext_new"]["job_mode"], "external")
+        self.assertEqual(jobs_map["leg_fw"]["job_mode"], "external")
+        self.assertEqual(jobs_map["leg_agent"]["job_mode"], "agent")
+
+        # 5. Re-running init_sample preserves existing job_mode and backfills missing job_mode
+        self.engine.init_sample(
+            source_path=str(src_e),
+            project_id="job_ext_new",
+            guide_text="# 规范\n自然翻译。",
+            job_mode="agent",
+        )
+        self.assertEqual(
+            translator_engine.read_json(self.engine._paths("job_ext_new")["checkpoint"])["job_mode"],
+            "external",
+        )
+        self.engine.init_sample(
+            source_path=str(self.root / "leg_agent.txt"),
+            project_id="leg_agent",
+            guide_text="# 规范\n自然翻译。",
+            job_mode="external",
+        )
+        self.assertEqual(
+            translator_engine.read_json(self.engine._paths("leg_agent")["checkpoint"])["job_mode"],
+            "external",
+        )
+
+    def test_bidirectional_mutual_exclusion_and_cross_project_parallelism(self):
+        src_a = self._make_file("proj_a.txt", count=3)
+        src_b = self._make_file("proj_b.txt", count=3)
+        self.engine.init_sample(
+            source_path=str(src_a),
+            project_id="proj_a",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=180,
+            max_chars=300,
+        )
+        self.engine.init_sample(
+            source_path=str(src_b),
+            project_id="proj_b",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=180,
+            max_chars=300,
+        )
+
+        # Direction A: External running/pausing on proj_a rejects Agent writes on proj_a, allows proj_b
+        started = threading.Event()
+        release = threading.Event()
+
+        def _blocking_handler(_path, _auth, _body):
+            started.set()
+            release.wait(timeout=5.0)
+            return "【角色A】\n「翻译完成的内容段落。故事继续推进。」" * 3
+
+        _ProgrammableOpenAIHandler.handler_fn = _blocking_handler
+        disp_a = self.engine.start_external_translate(
+            project_id="proj_a",
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            use_exemplar=False,
+        )
+        self.assertTrue(started.wait(timeout=3.0))
+
+        for fn in (
+            lambda: self.engine.save_rules("proj_a", style_summary="test"),
+            lambda: self.engine.pilot_step("proj_a", count=1),
+            lambda: self.engine.approve_pilot("proj_a"),
+            lambda: self.engine.translate_step("proj_a", volume_index=0),
+        ):
+            rej = fn()
+            self.assertTrue(rej.get("rejected"), rej)
+            self.assertEqual(rej.get("reason"), "external_task_active")
+
+        # Cross-project parallelism: proj_b Agent pilot_step succeeds while proj_a external is running
+        pb_pilot = self.engine.pilot_step("proj_b", count=1)
+        self.assertEqual(pb_pilot["next_action"], "translate_pilot")
+
+        # Also check pausing status rejects Agent writes
+        self.engine.cancel_external_task(task_id=disp_a["task_id"])
+        rej_pausing = self.engine.translate_step("proj_a", volume_index=0)
+        self.assertTrue(rej_pausing.get("rejected"))
+        self.assertEqual(rej_pausing.get("reason"), "external_task_active")
+
+        release.set()
+        self.engine.wait_external_task(disp_a["task_id"], timeout=5.0)
+
+        # Direction B: proj_b now has a fresh in_progress chunk from pilot_step -> rejects external start on proj_b
+        detail_b = self.engine.get_job_detail("proj_b")
+        self.assertTrue(detail_b["has_active_agent_task"])
+        self.assertEqual(detail_b["active_agent_task"]["project_id"], "proj_b")
+        self.assertIn(pb_pilot["chunk_id"], detail_b["active_agent_task"]["chunk_ids"])
+
+        rej_ext_b = self.engine.start_external_translate(
+            project_id="proj_b",
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            use_exemplar=False,
+        )
+        self.assertTrue(rej_ext_b.get("rejected"))
+        self.assertEqual(rej_ext_b.get("reason"), "agent_task_active")
+        self.assertFalse(rej_ext_b.get("ok"))
+
+        # Cross-project parallelism: while proj_b is Agent in_progress, proj_a can start external API normally
+        _ProgrammableOpenAIHandler.handler_fn = lambda _p, _a, _b: "【角色A】\n「并行翻译的文本段落。故事继续推进。」" * 3
+        disp_a2 = self.engine.start_external_translate(
+            project_id="proj_a",
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            use_exemplar=False,
+        )
+        self.assertFalse(disp_a2.get("rejected"))
+        self.engine.wait_external_task(disp_a2["task_id"], timeout=5.0)
+
+        # TTL expiration: expire proj_b in_progress timestamp (> 300s) -> lock auto-releases
+        cp_b_path = self.engine._paths("proj_b")["checkpoint"]
+        cp_b = translator_engine.read_json(cp_b_path)
+        cp_b["chunks"][pb_pilot["chunk_id"]]["updated_at"] = int(time.time()) - 305
+        translator_engine.atomic_write_json(cp_b_path, cp_b)
+
+        detail_b_expired = self.engine.get_job_detail("proj_b")
+        self.assertFalse(detail_b_expired["has_active_agent_task"])
+        self.assertIsNone(detail_b_expired["active_agent_task"])
+
+        ok_ext_b = self.engine.start_external_translate(
+            project_id="proj_b",
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            use_exemplar=False,
+        )
+        self.assertFalse(ok_ext_b.get("rejected"))
+        self.engine.wait_external_task(ok_ext_b["task_id"], timeout=5.0)
 
 
 if __name__ == "__main__":

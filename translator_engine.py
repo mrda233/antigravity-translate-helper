@@ -1311,6 +1311,7 @@ class TranslatorEngine:
         self._bg_tasks: Dict[str, Dict[str, Any]] = {}
         self._bg_threads: Dict[str, threading.Thread] = {}
         self._bg_cancel_events: Dict[str, threading.Event] = {}
+        self._agent_activity: Dict[str, Dict[str, Any]] = {}
         self._retry_base_delay: float = 1.0
 
         if not self.config_path.exists():
@@ -2322,8 +2323,12 @@ class TranslatorEngine:
         ignore_stale_preset: bool = False,
         use_stale_preset: bool = False,
         auto_extract: Optional[bool] = None,
+        job_mode: str = "agent",
     ) -> Dict[str, Any]:
         """Initialize a project: enforce 4-tier launch preset & liveness gate, chunk source, load guide/glossary, and sample."""
+        eff_job_mode = str(job_mode or "agent").strip().lower()
+        if eff_job_mode not in ("agent", "external"):
+            raise ValueError(f"Unsupported job_mode: {job_mode!r}. Use 'agent' or 'external'.")
         explicit_source = normalize_source_path(source_path)
         consume_source_path = False
 
@@ -2511,6 +2516,7 @@ class TranslatorEngine:
                     "display_name": display_name,
                     "source_path": str(src_file),
                     "source_sha256": source_sha256,
+                    "job_mode": eff_job_mode,
                     "stage": "init",
                     "pilot_chunk_ids": [],
                     "chunks": {
@@ -2527,9 +2533,16 @@ class TranslatorEngine:
                     },
                 }
                 atomic_write_json(p["checkpoint"], checkpoint)
-            elif not str(checkpoint.get("display_name") or "").strip():
-                checkpoint["display_name"] = display_name
-                atomic_write_json(p["checkpoint"], checkpoint)
+            else:
+                cp_changed = False
+                if not str(checkpoint.get("display_name") or "").strip():
+                    checkpoint["display_name"] = display_name
+                    cp_changed = True
+                if checkpoint.get("job_mode") not in ("agent", "external"):
+                    checkpoint["job_mode"] = eff_job_mode
+                    cp_changed = True
+                if cp_changed:
+                    atomic_write_json(p["checkpoint"], checkpoint)
 
             # 3. Style guide handling (user_provided vs auto_generated)
             if resolved_guide_md is not None:
@@ -2652,6 +2665,7 @@ class TranslatorEngine:
                     "file_name": src_file.name,
                     "source_path_from_preset": consume_source_path,
                     "project_id": project_id,
+                    "job_mode": self._infer_job_mode(checkpoint),
                     "total_chars": len(raw_text),
                     "total_chunks": len(chunks),
                     "total_volumes": total_volumes,
@@ -2685,6 +2699,7 @@ class TranslatorEngine:
                 "file_name": src_file.name,
                 "source_path_from_preset": consume_source_path,
                 "project_id": project_id,
+                "job_mode": self._infer_job_mode(checkpoint),
                 "source_sha256": source_sha256,
                 "total_chars": len(raw_text),
                 "total_chunks": len(chunks),
@@ -2726,6 +2741,9 @@ class TranslatorEngine:
     ) -> Dict[str, Any]:
         """Save structured translation rules while strictly honoring user_provided style guides."""
         with self._lock:
+            ext_lock = self._check_external_lock_for_agent(project_id)
+            if ext_lock is not None:
+                return ext_lock
             p = self._paths(project_id)
             p["dir"].mkdir(parents=True, exist_ok=True)
             existing = read_json(p["rules"])
@@ -2857,19 +2875,16 @@ class TranslatorEngine:
         return result
 
     @staticmethod
-    def _compact_glossary_for_llm(matched: List[Dict[str, Any]]) -> List[Dict[str, str]]:
-        """Strip engine-only matching flags (regex/case_sensitive) and empty info to slim LLM payload."""
-        compact: List[Dict[str, str]] = []
+    def _compact_glossary_for_llm(matched: List[Dict[str, Any]]) -> List[str]:
+        """Strip engine-only matching flags and compress entries into compact strings for LLM payload."""
+        compact: List[str] = []
         for entry in matched:
             src = str(entry.get("src") or "")
             dst = str(entry.get("dst") or "")
             if not src:
                 continue
-            item: Dict[str, str] = {"src": src, "dst": dst}
             info = str(entry.get("info") or "").strip()
-            if info:
-                item["info"] = info
-            compact.append(item)
+            compact.append(f"{src}=>{dst}({info})" if info else f"{src}=>{dst}")
         return compact
 
     def _get_prev_context(
@@ -2956,6 +2971,9 @@ class TranslatorEngine:
     ) -> Dict[str, Any]:
         """Single-step piggyback pilot translation for 2-3 chunks."""
         with self._lock:
+            ext_lock = self._check_external_lock_for_agent(project_id)
+            if ext_lock is not None:
+                return ext_lock
             p = self._paths(project_id)
             chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
             all_chunks = chunks_doc.get("chunks", [])
@@ -3018,6 +3036,7 @@ class TranslatorEngine:
                     break
 
             if next_cid is None:
+                self._agent_activity.pop(project_id, None)
                 atomic_write_json(p["checkpoint"], checkpoint)
                 preview_path = self._write_pilot_preview(project_id, chunks_doc, checkpoint)
                 done_payload: Dict[str, Any] = {
@@ -3030,8 +3049,13 @@ class TranslatorEngine:
                     done_payload["last_eval"] = last_eval
                 return done_payload
 
+            now_ts = int(time.time())
             checkpoint["chunks"][next_cid]["status"] = "in_progress"
-            checkpoint["chunks"][next_cid]["updated_at"] = int(time.time())
+            checkpoint["chunks"][next_cid]["updated_at"] = now_ts
+            self._agent_activity[project_id] = {
+                "chunk_id": next_cid,
+                "updated_at": now_ts,
+            }
             atomic_write_json(p["checkpoint"], checkpoint)
 
             src_text = self._get_chunk_source_text(chunks_doc, checkpoint, next_cid)
@@ -3089,6 +3113,9 @@ class TranslatorEngine:
     def approve_pilot(self, project_id: str, fetch_next: bool = False) -> Dict[str, Any]:
         """Promote all pilot_pending chunks to done (zero waste), optionally fetch next chunk or auto-export."""
         with self._lock:
+            ext_lock = self._check_external_lock_for_agent(project_id)
+            if ext_lock is not None:
+                return ext_lock
             p = self._paths(project_id)
             chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
             promoted: List[str] = []
@@ -3118,6 +3145,7 @@ class TranslatorEngine:
             }
 
             if remaining_pending == 0:
+                self._agent_activity.pop(project_id, None)
                 atomic_write_json(p["checkpoint"], checkpoint)
                 res.update(self._auto_export_on_completion(project_id, leaves))
                 return res
@@ -3129,6 +3157,10 @@ class TranslatorEngine:
                 next_state["status"] = "in_progress"
                 next_state["updated_at"] = now
                 checkpoint["stage"] = "running"
+                self._agent_activity[project_id] = {
+                    "chunk_id": next_cid,
+                    "updated_at": now,
+                }
                 atomic_write_json(p["checkpoint"], checkpoint)
 
                 src_text = next_leaf["source_text"]
@@ -3149,6 +3181,7 @@ class TranslatorEngine:
                     res["harmless_hint"] = True
                 return res
 
+            self._agent_activity.pop(project_id, None)
             atomic_write_json(p["checkpoint"], checkpoint)
             return res
 
@@ -3164,6 +3197,9 @@ class TranslatorEngine:
     ) -> Dict[str, Any]:
         """Piggyback step: commit previous chunk translation and dispatch next pending chunk in volume."""
         with self._lock:
+            ext_lock = self._check_external_lock_for_agent(project_id)
+            if ext_lock is not None:
+                return ext_lock
             p = self._paths(project_id)
             chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
 
@@ -3208,6 +3244,7 @@ class TranslatorEngine:
                 all_done = all(lf["state"].get("status") in ("done", "done_external") for lf in leaves)
                 if all_done:
                     checkpoint["stage"] = "completed"
+                self._agent_activity.pop(project_id, None)
                 atomic_write_json(p["checkpoint"], checkpoint)
                 vol_counts: Dict[str, int] = {}
                 for lf in vol_leaves:
@@ -3233,8 +3270,13 @@ class TranslatorEngine:
 
             next_cid = next_leaf["chunk_id"]
             next_state = checkpoint["chunks"][next_cid]
+            now_ts = int(time.time())
             next_state["status"] = "in_progress"
-            next_state["updated_at"] = int(time.time())
+            next_state["updated_at"] = now_ts
+            self._agent_activity[project_id] = {
+                "chunk_id": next_cid,
+                "updated_at": now_ts,
+            }
             atomic_write_json(p["checkpoint"], checkpoint)
 
             src_text = next_leaf["source_text"]
@@ -3327,6 +3369,7 @@ class TranslatorEngine:
 
             return {
                 "project_id": project_id,
+                "job_mode": self._infer_job_mode(checkpoint),
                 "source_path": chunks_doc.get("source_path", ""),
                 "stage": checkpoint.get("stage", "init"),
                 "guide_source": rules.get("guide_source", "auto_generated"),
@@ -3442,6 +3485,7 @@ class TranslatorEngine:
 
                     summary.update(
                         {
+                            "job_mode": self._infer_job_mode(checkpoint),
                             "display_name": self._resolve_display_name(checkpoint, child.name, chunks_doc),
                             "file_name": file_name,
                             "work_project_name": work_project_name,
@@ -3507,6 +3551,7 @@ class TranslatorEngine:
                         if child.is_dir() and resolved != root and root in resolved.parents:
                             shutil.rmtree(resolved)
                             deleted_ids.append(child.name)
+                self._agent_activity.clear()
                 return {
                     "deleted": bool(deleted_ids),
                     "delete_all": True,
@@ -3521,6 +3566,7 @@ class TranslatorEngine:
             if target.is_dir():
                 shutil.rmtree(target)
                 deleted_ids.append(str(project_id))
+            self._agent_activity.pop(str(project_id), None)
             return {
                 "deleted": bool(deleted_ids),
                 "delete_all": False,
@@ -3532,7 +3578,7 @@ class TranslatorEngine:
     def get_job_detail(self, project_id: str) -> Dict[str, Any]:
         """Detailed job payload for the MCP App sidebar UI."""
         with self._lock:
-            status = self.get_status(project_id, heal_stalled=True)
+            status = self.get_status(project_id, heal_stalled=False)
             chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
             leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
             chunk_items = []
@@ -3554,11 +3600,15 @@ class TranslatorEngine:
                     }
                 )
             active_task = self._get_active_task_summary(project_id)
+            active_agent = self._get_active_agent_summary(project_id)
             return {
                 **status,
+                "job_mode": self._infer_job_mode(checkpoint),
                 "display_name": self._resolve_display_name(checkpoint, project_id, chunks_doc),
                 "active_task": active_task,
                 "has_active_external_task": active_task is not None,
+                "active_agent_task": active_agent,
+                "has_active_agent_task": active_agent is not None,
                 "quota_estimate": self.estimate_gemini4_quota(int(chunks_doc.get("total_chars", 0))),
                 "chunks": chunk_items,
                 "rules_summary": {
@@ -3567,6 +3617,74 @@ class TranslatorEngine:
                     "glossary_count": len(rules.get("glossary", [])),
                 },
             }
+
+    @staticmethod
+    def _infer_job_mode(checkpoint: Any) -> str:
+        """Infer job_mode ('external' | 'agent') from checkpoint, supporting legacy saves."""
+        if not isinstance(checkpoint, dict):
+            return "agent"
+        explicit = checkpoint.get("job_mode")
+        if explicit in ("external", "agent"):
+            return str(explicit)
+        if checkpoint.get("flywheel"):
+            return "external"
+        if str(checkpoint.get("exemplar_chunk_id") or "").strip():
+            return "external"
+        for st in (checkpoint.get("chunks") or {}).values():
+            if not isinstance(st, dict):
+                continue
+            if st.get("status") == "done_external" or str(st.get("provider") or "").startswith("external:"):
+                return "external"
+        return "agent"
+
+    def _get_active_agent_summary(self, project_id: str, ttl_seconds: int = 300) -> Optional[Dict[str, Any]]:
+        """Return active Agent translation summary if fresh in_progress chunks exist. Caller holds self._lock."""
+        cp = read_json(self._paths(project_id)["checkpoint"])
+        if not isinstance(cp, dict):
+            return None
+        active_ext = self._get_active_task_summary(project_id)
+        ext_running = set(active_ext.get("running_chunks") or []) if active_ext else set()
+        now = int(time.time())
+        agent_cids: List[str] = []
+        max_ts = 0
+        for cid, st in (cp.get("chunks") or {}).items():
+            if not isinstance(st, dict):
+                continue
+            if st.get("status") != "in_progress":
+                continue
+            if str(st.get("provider") or "").startswith("external:"):
+                continue
+            if cid in ext_running:
+                continue
+            upd = int(st.get("updated_at") or 0)
+            if upd <= 0 or (now - upd) > ttl_seconds:
+                continue
+            agent_cids.append(str(cid))
+            if upd > max_ts:
+                max_ts = upd
+        if not agent_cids:
+            return None
+        return {
+            "project_id": project_id,
+            "chunk_ids": agent_cids,
+            "count": len(agent_cids),
+            "updated_at": max_ts,
+        }
+
+    def _check_external_lock_for_agent(self, project_id: str) -> Optional[Dict[str, Any]]:
+        """Reject Agent writes while an external API task is active on the same project_id. Caller holds self._lock."""
+        if self._get_active_task_summary(project_id) is not None:
+            return {
+                "ok": False,
+                "rejected": True,
+                "reason": "external_task_active",
+                "project_id": project_id,
+                "message": (
+                    f"项目 '{project_id}' 正在进行外部 API 自动翻译，为防止双写冲突已拒绝 Agent 写入。"
+                    "请先在面板中暂停外部任务（其他任务可正常并行）。"
+                ),
+            }
+        return None
 
     def _get_active_task_summary(self, project_id: str) -> Optional[Dict[str, Any]]:
         """Return active (running/pausing) external task summary for a project. Caller holds self._lock."""
@@ -5018,6 +5136,20 @@ class TranslatorEngine:
                         "status": "already_running",
                         "project_id": project_id,
                     }
+
+            active_agent = self._get_active_agent_summary(project_id)
+            if active_agent is not None:
+                return {
+                    "ok": False,
+                    "rejected": True,
+                    "reason": "agent_task_active",
+                    "project_id": project_id,
+                    "active_agent": active_agent,
+                    "message": (
+                        f"项目 '{project_id}' 当前正由 Agent 翻译中（切片 {', '.join(active_agent['chunk_ids'][:5])}），"
+                        "为防止双写冲突已锁定外部 API 启动；不同任务可正常并行。"
+                    ),
+                }
 
             chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
             leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
@@ -6667,6 +6799,7 @@ class TranslatorEngine:
             ui_alive=True,
             use_stale_preset=True,
             auto_extract=True,
+            job_mode="external",
         )
         if init_res.get("missing_source_path") or init_res.get("preset_stale") or init_res.get("awaiting_style_guide"):
             return {"ok": False, **init_res}
@@ -6685,12 +6818,17 @@ class TranslatorEngine:
             epoch_max_lanes=epoch_max_lanes,
             timeout_override=timeout_override,
         )
+        if task_res.get("rejected") and not task_res.get("task_id"):
+            return {"ok": False, **task_res}
         return {
             "ok": not bool(task_res.get("rejected")),
             "rejected": bool(task_res.get("rejected", False)),
+            "reason": str(task_res.get("reason") or ""),
+            "message": str(task_res.get("message") or ""),
             "project_id": resolved_pid,
-            "task_id": task_res["task_id"],
-            "status": task_res["status"],
+            "job_mode": str(init_res.get("job_mode") or "external"),
+            "task_id": str(task_res.get("task_id") or ""),
+            "status": str(task_res.get("status") or ""),
             "file_name": init_res.get("file_name", ""),
             "total_chars": int(init_res.get("total_chars", 0)),
             "total_chunks": int(init_res.get("total_chunks", 0)),

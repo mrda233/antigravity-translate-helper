@@ -1294,6 +1294,207 @@ details.card[open] summary { margin-bottom: 8px; }
   font-size: 11px;
   color: #F59E0B;
 }
+
+/* v1.4.0 Dual-Engine Isolation, Agent 1-2-3 Stepper & Responsive Rules Split */
+.rules-split-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  align-items: stretch;
+}
+.rules-split-grid > .card {
+  margin-bottom: 0;
+}
+@media (min-width: 860px) {
+  .rules-split-grid {
+    grid-template-columns: 1fr 1fr;
+    gap: 22px;
+    align-items: stretch;
+  }
+}
+.rules-pane {
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.rules-pane-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid #E2E8F0;
+}
+.rules-pane-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 10px;
+  border-left: 3px solid #3B82F6;
+  min-width: 0;
+}
+.rules-pane-work .rules-pane-title-wrap {
+  border-left-color: #10B981;
+}
+.rules-pane-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+.rules-pane-subtitle {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+.rules-pane .list-stack {
+  flex: 1;
+}
+.rules-pane .item-card {
+  background: #FFFFFF;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+[data-theme="dark"] .rules-pane {
+  background: var(--bg-secondary);
+  border-color: var(--border-primary);
+}
+[data-theme="dark"] .rules-pane-header {
+  border-bottom-color: var(--border-primary);
+}
+[data-theme="dark"] .rules-pane .item-card {
+  background: var(--bg-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+#tab-launch[data-work-mode="agent"] #extTaskBanner,
+#tab-launch[data-work-mode="agent"] #extLaunchPanel,
+#tab-launch[data-work-mode="agent"] #jobExtActionBar,
+#tab-launch[data-work-mode="agent"] #jobExemplarBadge,
+#tab-launch[data-work-mode="agent"] #btnPreviewExemplar,
+#tab-launch[data-work-mode="agent"] #exemplarInlinePanel,
+#tab-launch[data-work-mode="agent"] #flywheelRightPane,
+#tab-launch[data-work-mode="agent"] #legendExemplarItem {
+  display: none !important;
+}
+#tab-launch[data-work-mode="external"] #agentAutoExtractRow,
+#tab-launch[data-work-mode="external"] #agentLaunchActions,
+#tab-launch[data-work-mode="external"] #agentGuideCard,
+#tab-launch[data-work-mode="external"] #subagentInfoCard {
+  display: none !important;
+}
+
+.job-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.job-show-all-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.job-show-all-chk input {
+  width: auto;
+  margin: 0;
+}
+
+.agent-stepper {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin-top: 8px;
+}
+.agent-step {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+}
+.agent-step-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 24px;
+  flex-shrink: 0;
+}
+.agent-step-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: all 0.18s ease;
+}
+.agent-step-line {
+  width: 2px;
+  flex: 1;
+  min-height: 12px;
+  margin: 3px 0;
+  background: var(--border-primary);
+  border-radius: 99px;
+  transition: background 0.18s ease;
+}
+.agent-step:last-child .agent-step-line {
+  display: none;
+}
+.agent-step-body {
+  flex: 1;
+  min-width: 0;
+  padding-bottom: 10px;
+}
+.agent-step:last-child .agent-step-body {
+  padding-bottom: 2px;
+}
+.agent-step-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 22px;
+}
+.agent-step-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  margin-top: 2px;
+}
+.agent-step.is-active .agent-step-badge {
+  background: var(--text-info);
+  border-color: var(--text-info);
+  color: #ffffff;
+  box-shadow: 0 0 0 3px rgba(9, 105, 218, 0.16);
+}
+.agent-step.is-active .agent-step-title {
+  color: var(--text-info);
+}
+.agent-step.is-done .agent-step-badge {
+  background: var(--bg-success);
+  border-color: var(--text-success);
+  color: var(--text-success);
+}
+.agent-step.is-done .agent-step-line {
+  background: var(--text-success);
+}
+.agent-step.is-done .agent-step-title {
+  color: var(--text-success);
+}
 </style>
 </head>
 <body>
@@ -1311,26 +1512,20 @@ details.card[open] summary { margin-bottom: 8px; }
   </header>
 
   <nav class="tabs" role="tablist">
-    <button class="tab-btn active" data-tab="launch" role="tab">开局与补翻</button>
-    <button class="tab-btn" data-tab="guides" role="tab">全局规范库</button>
-    <button class="tab-btn" data-tab="projects" role="tab">作品与词库</button>
-    <button class="tab-btn" data-tab="apis" role="tab">外部 API</button>
+    <button class="tab-btn active" data-tab="external" role="tab">API 直翻</button>
+    <button class="tab-btn" data-tab="agent" role="tab">Agent 精翻</button>
+    <button class="tab-btn" data-tab="rules" role="tab">规范与词库</button>
+    <button class="tab-btn" data-tab="apis" role="tab">API 设置</button>
   </nav>
 
   <main class="main">
     <div id="toastBanner" class="banner"></div>
 
     <!-- =================================================================== -->
-    <!-- TAB 1: 开局与补翻 (Default Sidebar View)                             -->
+    <!-- WORKBENCH: API 直翻 / Agent 精翻 (Isolated by data-work-mode)         -->
     <!-- =================================================================== -->
-    <section id="tab-launch" class="tab-panel active">
+    <section id="tab-launch" class="tab-panel active" data-work-mode="external">
       <div id="extTaskBanner" class="banner banner-info"></div>
-
-      <!-- Dual Mode Switch: Agent 协作 / 外部 API 直翻 -->
-      <div id="launchModeSeg" class="seg-control" role="tablist" aria-label="翻译执行模式">
-        <button type="button" class="seg-btn active" data-launch-mode="agent" role="tab">Agent 协作</button>
-        <button type="button" class="seg-btn seg-ext" data-launch-mode="external" role="tab">外部 API 直翻</button>
-      </div>
 
       <!-- Upper Section: 开局规范配置 -->
       <div class="card" id="launchConfigCard">
@@ -1366,7 +1561,7 @@ details.card[open] summary { margin-bottom: 8px; }
               <span id="launchGlobalCount" class="muted">已选 0 项</span>
             </label>
             <div id="launchGlobalChecklist" class="checklist">
-              <div class="empty-state" style="padding:8px;">暂无全局规范，请前往「全局规范库」新增</div>
+              <div class="empty-state" style="padding:8px;">暂无全局规范，请前往「规范与词库」新增</div>
             </div>
           </div>
 
@@ -1512,6 +1707,49 @@ details.card[open] summary { margin-bottom: 8px; }
         </div>
       </div>
 
+      <!-- Agent 精翻流程指引 (Visible only in agent mode, collapsible, default expanded) -->
+      <div class="card" id="agentGuideCard" style="display:none;">
+        <div class="collapse-bar" id="agentGuideCollapseBar" title="点击展开/折叠 Agent 精翻流程指引">
+          <div class="card-title" style="flex-shrink:0;">
+            <span>Agent 精翻流程指引</span>
+          </div>
+          <div id="agentGuideSummaryText" class="collapse-summary muted">1 · 开局定调 → 2 · 试翻验收 → 3 · 确认批翻</div>
+          <button type="button" id="btnToggleAgentGuide" class="btn btn-sm">收起</button>
+        </div>
+        <div id="agentGuideBody" class="agent-stepper">
+          <div class="agent-step is-active" id="agentStep1" data-step="1">
+            <div class="agent-step-rail">
+              <span class="agent-step-badge" id="agentStepBadge1">1</span>
+              <span class="agent-step-line"></span>
+            </div>
+            <div class="agent-step-body">
+              <div class="agent-step-title">1 · 开局定调</div>
+              <div class="agent-step-desc">在上方选好待翻文件与规范后，在对话中发送「开始翻译」。模型会自动加载预设并给出额度消耗估算；若未选规范且需提炼规则，请先切换 Carbon / Neon 等高阶模型处理。<strong>特殊情况</strong>：若已选好文件与规范，也可直接说「开始试翻 x 片」，模型会自动加载规则并直接进入试翻。</div>
+            </div>
+          </div>
+          <div class="agent-step" id="agentStep2" data-step="2">
+            <div class="agent-step-rail">
+              <span class="agent-step-badge" id="agentStepBadge2">2</span>
+              <span class="agent-step-line"></span>
+            </div>
+            <div class="agent-step-body">
+              <div class="agent-step-title">2 · 试翻验收</div>
+              <div class="agent-step-desc">发送「开始试翻 3 片」（或自定义片数），完成后查阅试翻预览文件；如口吻或称谓不满意，可直接提出修改意见或重新试翻。</div>
+            </div>
+          </div>
+          <div class="agent-step" id="agentStep3" data-step="3">
+            <div class="agent-step-rail">
+              <span class="agent-step-badge" id="agentStepBadge3">3</span>
+              <span class="agent-step-line"></span>
+            </div>
+            <div class="agent-step-body">
+              <div class="agent-step-title">3 · 确认批翻</div>
+              <div class="agent-step-desc">回复「确认，开始批翻」正式进入批量翻译循环（长文按卷自动派发子 Agent 接力），完成后自动导出译文；若有拒翻或异常切片，可在下方矩阵标记重翻或调用外部 API 补翻。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Lower Section: 当前任务与切片矩阵 -->
       <div class="card">
         <div class="card-header">
@@ -1519,7 +1757,13 @@ details.card[open] summary { margin-bottom: 8px; }
             <span>当前任务与切片矩阵</span>
             <span id="abnormalCountBadge" class="badge">0</span>
           </div>
-          <select id="jobSelect" class="inline-sel" title="选择翻译任务"></select>
+          <div class="job-select-wrap">
+            <select id="jobSelect" class="inline-sel" title="选择翻译任务"></select>
+            <label class="job-show-all-chk" title="默认仅显示当前模式任务；勾选后显示全部任务并附带 [API] / [Agent] 标签">
+              <input type="checkbox" id="chkShowAllJobs" />
+              <span>显示全部</span>
+            </label>
+          </div>
         </div>
 
         <div id="jobProgressStrip" style="display:none;margin-bottom:8px;">
@@ -1558,6 +1802,10 @@ details.card[open] summary { margin-bottom: 8px; }
           </div>
         </div>
 
+        <div id="agentLockBanner" class="ext-warn-box" style="display:none;margin-bottom:8px;">
+          <span id="agentLockBannerText">🔒 当前任务正由 Agent 翻译中，已锁定外部 API 写入；切换其他任务可并行。</span>
+        </div>
+
         <div id="jobExtActionBar" class="job-ext-bar" style="display:none;">
           <div class="row-between" style="gap:6px;flex-wrap:wrap;align-items:center;">
             <div class="row" style="gap:6px;flex-wrap:wrap;align-items:center;">
@@ -1579,7 +1827,7 @@ details.card[open] summary { margin-bottom: 8px; }
                 <span class="matrix-legend-item"><span class="legend-dot mc-pending"></span>待翻 <strong id="cntPending">0</strong></span>
                 <span class="matrix-legend-item"><span class="legend-dot mc-running"></span>翻译中 <strong id="cntRunning">0</strong></span>
                 <span class="matrix-legend-item"><span class="legend-dot mc-done"></span>已完成 <strong id="cntDone">0</strong></span>
-                <span class="matrix-legend-item"><span class="legend-dot mc-exemplar"></span>标杆 <strong id="cntExemplar">0</strong></span>
+                <span class="matrix-legend-item" id="legendExemplarItem"><span class="legend-dot mc-exemplar"></span>标杆 <strong id="cntExemplar">0</strong></span>
                 <span class="matrix-legend-item"><span class="legend-dot mc-abnormal"></span>异常 <strong id="cntAbnormal">0</strong></span>
               </div>
               <button type="button" id="btnMatrixAbnormalFilter" class="filter-pill">仅看异常 (0)</button>
@@ -1687,37 +1935,39 @@ details.card[open] summary { margin-bottom: 8px; }
     </section>
 
     <!-- =================================================================== -->
-    <!-- TAB 2: 全局规范库 (Pure Item List)                                   -->
+    <!-- TAB 3: 规范与词库 (Responsive 2-column >= 860px, stacked < 860px)     -->
     <!-- =================================================================== -->
-    <section id="tab-guides" class="tab-panel">
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title"><span>全局翻译规范库（跨项目复用）</span></div>
-          <button type="button" id="btnNewGuide" class="btn btn-sm btn-primary">+ 新增</button>
+    <section id="tab-rules" class="tab-panel">
+      <div class="rules-split-grid">
+        <div class="rules-pane rules-pane-global">
+          <div class="rules-pane-header">
+            <div class="rules-pane-title-wrap">
+              <div class="rules-pane-title">全局翻译规范库</div>
+              <div class="rules-pane-subtitle">跨项目复用 · 通用译风与基础词库</div>
+            </div>
+            <button type="button" id="btnNewGuide" class="btn btn-sm btn-primary">+ 新增</button>
+          </div>
+          <div id="guidesList" class="list-stack">
+            <div class="empty-state">暂无全局规范，点击「+ 新增」创建</div>
+          </div>
         </div>
-        <div id="guidesList" class="list-stack">
-          <div class="empty-state">暂无全局规范，点击「+ 新增」创建</div>
+        <div class="rules-pane rules-pane-work">
+          <div class="rules-pane-header">
+            <div class="rules-pane-title-wrap">
+              <div class="rules-pane-title">作品档案与专属词库</div>
+              <div class="rules-pane-subtitle">按作品隔离 · 角色口吻与专属术语</div>
+            </div>
+            <button type="button" id="btnNewProject" class="btn btn-sm btn-primary">+ 新增</button>
+          </div>
+          <div id="projectsList" class="list-stack">
+            <div class="empty-state">暂无作品档案，点击「+ 新增」创建</div>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- =================================================================== -->
-    <!-- TAB 3: 作品与词库 (Pure Item List)                                   -->
-    <!-- =================================================================== -->
-    <section id="tab-projects" class="tab-panel">
-      <div class="card">
-        <div class="card-header">
-          <div class="card-title"><span>作品档案与专属词库</span></div>
-          <button type="button" id="btnNewProject" class="btn btn-sm btn-primary">+ 新增</button>
-        </div>
-        <div id="projectsList" class="list-stack">
-          <div class="empty-state">暂无作品档案，点击「+ 新增」创建</div>
-        </div>
-      </div>
-    </section>
-
-    <!-- =================================================================== -->
-    <!-- TAB 4: 外部 API                                                      -->
+    <!-- TAB 4: API 设置                                                      -->
     <!-- =================================================================== -->
     <section id="tab-apis" class="tab-panel">
       <div class="card">
@@ -2175,7 +2425,10 @@ details.card[open] summary { margin-bottom: 8px; }
     } else if (msg.method === "ui/notifications/tool-result") {
       const data = extractToolPayload(msg.params || {});
       if (data && data.project_id) {
-        state.currentJobId = String(data.project_id);
+        const msgMode = data.job_mode || "agent";
+        if (state.showAllJobs || msgMode === state.launchMode) {
+          state.currentJobId = String(data.project_id);
+        }
       }
       refreshAll();
     }
@@ -2207,7 +2460,9 @@ details.card[open] summary { margin-bottom: 8px; }
     },
     launchCollapsed: false,
     launchUserToggled: false,
-    launchMode: "agent",       // "agent" | "external"
+    agentGuideCollapsed: false,
+    launchMode: "external",    // "external" | "agent"
+    showAllJobs: false,
     extExecMode: "epoch",      // "epoch" | "concurrent"
     extConcurrency: 3,
     extEpochMultiLane: false,
@@ -2233,6 +2488,9 @@ details.card[open] summary { margin-bottom: 8px; }
     editingGuideGlossary: [],
     pingTimer: null,
     pollTimer: null,
+    agentPollTimer: null,
+    agentPollBusy: false,
+    activeMainTab: "external",
     savePresetTimer: null
   };
 
@@ -2251,28 +2509,100 @@ details.card[open] summary { margin-bottom: 8px; }
     } catch (_) {}
   }
 
-  function switchMainTab(target) {
-    document.querySelectorAll(".tab-btn").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-tab") === target);
-    });
-    document.querySelectorAll(".tab-panel").forEach(function (p) {
-      p.classList.toggle("active", p.id === "tab-" + target);
-    });
+  function updateAgentGuideCollapseUI() {
+    const body = $("agentGuideBody");
+    const btn = $("btnToggleAgentGuide");
+    if (body) body.style.display = state.agentGuideCollapsed ? "none" : "flex";
+    if (btn) btn.textContent = state.agentGuideCollapsed ? "展开" : "收起";
+  }
+
+  function renderAgentGuideStepper() {
+    if (state.launchMode !== "agent") return;
+    const d = state.jobDetail;
+    let activeStep = 1;
+    if (d && state.currentJobId && d.project_id === state.currentJobId) {
+      const st = String(d.stage || "init");
+      const gs = String((d.rules_summary && d.rules_summary.guide_source) || d.guide_source || "auto_generated");
+      const isDoneAll = st === "completed" || (Number(d.total_chunks) > 0 && Number(d.done_chunks) >= Number(d.total_chunks));
+      if (isDoneAll) {
+        activeStep = 4;
+      } else if (st === "pilot_approved" || st === "running" || st === "translating" || d.has_active_agent_task) {
+        activeStep = 3;
+      } else if (st === "piloting" || st === "rules_ready" || (st === "init" && gs === "user_provided")) {
+        activeStep = 2;
+      } else {
+        activeStep = 1;
+      }
+    }
+    for (let n = 1; n <= 3; n++) {
+      const row = $("agentStep" + n);
+      const badge = $("agentStepBadge" + n);
+      const isDone = activeStep > n;
+      const isActive = activeStep === n;
+      if (row) {
+        row.classList.toggle("is-done", isDone);
+        row.classList.toggle("is-active", isActive);
+      }
+      if (badge) {
+        badge.textContent = isDone ? "✓" : String(n);
+      }
+    }
   }
 
   function applyLaunchModeUI() {
     const isExt = state.launchMode === "external";
-    document.querySelectorAll("#launchModeSeg .seg-btn").forEach(function (btn) {
-      btn.classList.toggle("active", btn.getAttribute("data-launch-mode") === state.launchMode);
-    });
+    const tabLaunch = $("tab-launch");
+    if (tabLaunch) {
+      tabLaunch.setAttribute("data-work-mode", isExt ? "external" : "agent");
+    }
     if ($("agentAutoExtractRow")) $("agentAutoExtractRow").style.display = isExt ? "none" : "flex";
     if ($("agentLaunchActions")) $("agentLaunchActions").style.display = isExt ? "none" : "flex";
+    if ($("agentGuideCard")) $("agentGuideCard").style.display = isExt ? "none" : "block";
     if ($("subagentInfoCard")) $("subagentInfoCard").style.display = isExt ? "none" : "";
     if ($("extLaunchPanel")) $("extLaunchPanel").style.display = isExt ? "flex" : "none";
     if (isExt && state.launchCollapsed && !state.launchUserToggled) {
       state.launchCollapsed = false;
       updateLaunchCollapseUI();
     }
+    updateAgentGuideCollapseUI();
+    renderAgentGuideStepper();
+    if ($("btnOpenJobDirInline")) {
+      $("btnOpenJobDirInline").style.display = (!isExt && state.jobDetail) ? "inline-block" : "none";
+    }
+    renderMasterControlBar();
+    renderFlywheelPane(false);
+    syncMatrixSplitLayout();
+  }
+
+  function switchMainTab(target, skipReload) {
+    let normTarget = target;
+    if (normTarget === "launch") {
+      normTarget = state.launchMode === "agent" ? "agent" : "external";
+    }
+    const isWorkTab = normTarget === "external" || normTarget === "agent";
+    const prevMode = state.launchMode;
+    state.activeMainTab = normTarget;
+
+    document.querySelectorAll(".tab-btn").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-tab") === normTarget);
+    });
+    document.querySelectorAll(".tab-panel").forEach(function (p) {
+      if (isWorkTab) {
+        p.classList.toggle("active", p.id === "tab-launch");
+      } else {
+        p.classList.toggle("active", p.id === "tab-" + normTarget);
+      }
+    });
+
+    if (isWorkTab) {
+      state.launchMode = normTarget;
+      safeStorageSet("agy_tr_work_mode_v14", normTarget);
+      applyLaunchModeUI();
+      if (!skipReload && prevMode !== normTarget) {
+        syncJobsForCurrentModeAndReload();
+      }
+    }
+    syncAgentPollLoop();
   }
 
   function applyExtExecModeUI() {
@@ -2493,11 +2823,16 @@ details.card[open] summary { margin-bottom: 8px; }
 
   document.addEventListener("visibilitychange", function () {
     syncPingLoop(document.visibilityState === "visible");
+    syncAgentPollLoop();
   });
   window.addEventListener("beforeunload", function () {
     if (state.pingTimer) {
       clearInterval(state.pingTimer);
       state.pingTimer = null;
+    }
+    if (state.agentPollTimer) {
+      clearInterval(state.agentPollTimer);
+      state.agentPollTimer = null;
     }
   });
 
@@ -2545,13 +2880,30 @@ details.card[open] summary { margin-bottom: 8px; }
     renderExtApiSelect();
   }
 
-  function formatJobOptionLabel(job) {
+  function formatJobOptionLabel(job, includeModeTag) {
     const pid = String((job && job.project_id) || "");
     const rawName = String((job && (job.display_name || job.project_id)) || "").trim();
     const shortName = rawName.length > 16 ? (rawName.slice(0, 16) + "…") : rawName;
     const suffix = pid.length >= 4 ? pid.slice(-4) : pid;
     const pct = typeof (job && job.progress_pct) === "number" ? job.progress_pct : 0;
-    return shortName + (suffix ? " · " + suffix : "") + " (" + pct + "%)";
+    const modeTag = includeModeTag ? ((job && job.job_mode === "external") ? " [API]" : " [Agent]") : "";
+    return shortName + (suffix ? " · " + suffix : "") + " (" + pct + "%)" + modeTag;
+  }
+
+  function getFilteredJobsForMode() {
+    if (state.showAllJobs) return state.jobs.slice();
+    const wantMode = state.launchMode === "agent" ? "agent" : "external";
+    return state.jobs.filter(function (j) {
+      return (j.job_mode || "agent") === wantMode;
+    });
+  }
+
+  function getModeEmptyJobHint() {
+    if (state.showAllJobs) return "暂无选中的翻译任务";
+    if (state.launchMode === "external") {
+      return "暂无 API 直翻任务（可在上方选文件直翻，或勾选「显示全部」查看历史）";
+    }
+    return "暂无 Agent 精翻任务（可在上方选好文件后在对话中发送「开始翻译」，或勾选「显示全部」）";
   }
 
   function updateJobSelectTooltip() {
@@ -2579,34 +2931,44 @@ details.card[open] summary { margin-bottom: 8px; }
     emptyOpt.textContent = "（未选中任务 · 下拉查看历史）";
     sel.appendChild(emptyOpt);
 
-    if (!state.jobs.length) {
+    const filtered = getFilteredJobsForMode();
+
+    if (!filtered.length) {
       state.currentJobId = "";
       state.jobDetail = null;
       state.matrixData = null;
+      state.flywheelData = null;
+      state.discoveredTermsCount = 0;
+      state.lastFlywheelSig = "";
+      state.emptyJobHint = getModeEmptyJobHint();
       sel.value = "";
       updateJobSelectTooltip();
       renderAbnormalSection();
       renderChunkMatrix();
+      renderFlywheelPane(true);
       renderArchiveJobs();
       return;
     }
 
     const pref = preferredProjectId ? String(preferredProjectId) : "";
-    if (pref && state.jobs.some(function (j) { return j.project_id === pref; })) {
+    if (pref && filtered.some(function (j) { return j.project_id === pref; })) {
       state.jobManuallyCleared = false;
       state.emptyJobHint = "";
       state.currentJobId = pref;
     } else {
-      const exists = state.jobs.some(function (j) { return j.project_id === state.currentJobId; });
+      const exists = filtered.some(function (j) { return j.project_id === state.currentJobId; });
       if (!exists) {
-        state.currentJobId = state.jobManuallyCleared ? "" : state.jobs[0].project_id;
+        state.currentJobId = state.jobManuallyCleared ? "" : filtered[0].project_id;
+        if (!state.currentJobId) {
+          state.emptyJobHint = getModeEmptyJobHint();
+        }
       }
     }
 
-    state.jobs.forEach(function (j) {
+    filtered.forEach(function (j) {
       const opt = document.createElement("option");
       opt.value = j.project_id;
-      opt.textContent = formatJobOptionLabel(j);
+      opt.textContent = formatJobOptionLabel(j, state.showAllJobs);
       opt.title = (j.display_name || j.project_id) + " (" + j.project_id + ")";
       if (j.project_id === state.currentJobId) opt.selected = true;
       sel.appendChild(opt);
@@ -2614,6 +2976,22 @@ details.card[open] summary { margin-bottom: 8px; }
     sel.value = state.currentJobId || "";
     updateJobSelectTooltip();
     renderArchiveJobs();
+  }
+
+  async function syncJobsForCurrentModeAndReload(preferredProjectId) {
+    const prevJobId = state.currentJobId;
+    state.jobManuallyCleared = false;
+    syncJobsUI(state.jobs, preferredProjectId);
+    if (state.currentJobId !== prevJobId) {
+      state.matrixPage = 1;
+      state.matrixFilter = "all";
+      state.matrixUserPaged = false;
+      closeExemplarPanel();
+      await loadJobDetail();
+    } else {
+      renderAgentGuideStepper();
+      renderAbnormalSection();
+    }
   }
 
   async function loadJobs(preferredProjectId) {
@@ -2685,7 +3063,77 @@ details.card[open] summary { margin-bottom: 8px; }
       renderMasterControlBar();
       refreshChunkModalBusyState();
     } catch (err) {
-      showToast("加载切片矩阵失败: " + err.message, "danger");
+      if (!opts.silent) {
+        showToast("加载切片矩阵失败: " + err.message, "danger");
+      }
+    }
+  }
+
+  function isCurrentJobCompleted() {
+    const d = state.jobDetail;
+    if (!d || !state.currentJobId || d.project_id !== state.currentJobId) return false;
+    if (d.stage === "completed") return true;
+    if (Number(d.total_chunks) > 0 && Number(d.done_chunks) >= Number(d.total_chunks)) return true;
+    return false;
+  }
+
+  function shouldRunAgentPoll() {
+    if (!bridgeConnected || document.hidden) return false;
+    if (!state.currentJobId || state.pollTimer) return false;
+    if (isCurrentJobCompleted()) return false;
+    const isWorkTab = state.activeMainTab === "agent" || state.activeMainTab === "external";
+    if (!isWorkTab) return false;
+    return state.activeMainTab === "agent" || isCurrentJobAgentLocked();
+  }
+
+  function stopAgentPoll() {
+    if (state.agentPollTimer) {
+      clearInterval(state.agentPollTimer);
+      state.agentPollTimer = null;
+    }
+  }
+
+  async function agentPollOnce() {
+    if (state.agentPollBusy || !shouldRunAgentPoll()) {
+      if (!shouldRunAgentPoll()) stopAgentPoll();
+      return;
+    }
+    state.agentPollBusy = true;
+    try {
+      const pid = state.currentJobId;
+      const detail = await callTool("app_jobs", { action: "detail", project_id: pid });
+      if (state.currentJobId !== pid) return;
+      state.jobDetail = detail;
+      if (detail && detail.active_task && (detail.active_task.status === "running" || detail.active_task.status === "pausing")) {
+        state.activeExtProjectId = pid;
+        state.activeExtStatus = detail.active_task.status;
+        state.activeExtInFlight = Number(detail.active_task.in_flight_count || (detail.active_task.running_chunks || []).length || 0);
+        if (!state.pollTimer || state.activeExtTaskId !== detail.active_task.task_id) {
+          startPollingExternalTask(detail.active_task.task_id, pid);
+          stopAgentPoll();
+          return;
+        }
+      }
+      renderAbnormalSection();
+      renderAgentGuideStepper();
+      await loadChunkPage(undefined, { silent: true });
+      if (isCurrentJobCompleted()) {
+        stopAgentPoll();
+      }
+    } catch (_) {
+      // 静默吞掉单次偶发超时，不弹 toast
+    } finally {
+      state.agentPollBusy = false;
+    }
+  }
+
+  function syncAgentPollLoop() {
+    if (!shouldRunAgentPoll()) {
+      stopAgentPoll();
+      return;
+    }
+    if (!state.agentPollTimer) {
+      state.agentPollTimer = setInterval(agentPollOnce, 3000);
     }
   }
 
@@ -2699,6 +3147,8 @@ details.card[open] summary { margin-bottom: 8px; }
       renderAbnormalSection();
       renderChunkMatrix();
       renderFlywheelPane(true);
+      renderAgentGuideStepper();
+      syncAgentPollLoop();
       return;
     }
     const detail = await callTool("app_jobs", { action: "detail", project_id: state.currentJobId });
@@ -2712,7 +3162,9 @@ details.card[open] summary { margin-bottom: 8px; }
       }
     }
     renderAbnormalSection();
+    renderAgentGuideStepper();
     await loadChunkPage();
+    syncAgentPollLoop();
   }
 
   async function refreshAll() {
@@ -2806,7 +3258,7 @@ details.card[open] summary { margin-bottom: 8px; }
 
     const listEl = $("launchGlobalChecklist");
     if (!state.guides.length) {
-      listEl.innerHTML = '<div class="empty-state" style="padding:8px;">暂无全局规范，请前往「全局规范库」新增</div>';
+      listEl.innerHTML = '<div class="empty-state" style="padding:8px;">暂无全局规范，请前往「规范与词库」新增</div>';
     } else {
       listEl.innerHTML = state.guides.map(function (g) {
         const isSel = selectedIds.has(g.id);
@@ -2904,6 +3356,13 @@ details.card[open] summary { margin-bottom: 8px; }
     renderAbnormalSection();
     renderChunkMatrix();
     renderFlywheelPane(true);
+    renderAgentGuideStepper();
+    syncAgentPollLoop();
+  }
+
+  function isCurrentJobAgentLocked() {
+    const d = state.jobDetail;
+    return Boolean(d && state.currentJobId && d.project_id === state.currentJobId && d.has_active_agent_task);
   }
 
   function renderMasterControlBar() {
@@ -2913,15 +3372,32 @@ details.card[open] summary { margin-bottom: 8px; }
     const retryAbnBtn = $("btnExtRetryAbnormal");
     const abnHint = $("jobExtAbnormalHint");
     const stageBadge = $("jobStageBadge");
+    const lockBanner = $("agentLockBanner");
+    const lockBannerText = $("agentLockBannerText");
 
     if (!d || !state.currentJobId) {
       if (extBar) extBar.style.display = "none";
       if (masterBtn) masterBtn.style.display = "none";
+      if (lockBanner) lockBanner.style.display = "none";
       return;
     }
 
     const active = getCurrentJobActiveState();
+    const agentLocked = isCurrentJobAgentLocked();
+    if (lockBanner) {
+      lockBanner.style.display = agentLocked ? "flex" : "none";
+      if (agentLocked && lockBannerText) {
+        const cids = (d.active_agent_task && Array.isArray(d.active_agent_task.chunk_ids))
+          ? d.active_agent_task.chunk_ids.slice(0, 4).join(", ")
+          : "";
+        lockBannerText.textContent = "🔒 当前任务正由 Agent 翻译中" + (cids ? "（切片 " + cids + "）" : "") + "，已锁定外部 API 写入；切换其他任务可并行。";
+      }
+    }
+
     const allChunks = Array.isArray(d.chunks) ? d.chunks : [];
+    const hasAgentInProgressChunk = allChunks.some(function (c) {
+      return c && c.status === "in_progress" && !c.external_api;
+    });
     const pendingCount = allChunks.filter(function (c) {
       return c.status === "pending" || c.status === "retry_pending";
     }).length;
@@ -2940,10 +3416,13 @@ details.card[open] summary { margin-bottom: 8px; }
       } else if (active.status === "pausing") {
         stageBadge.textContent = "正在暂停";
         stageBadge.className = "badge badge-suspect";
+      } else if (d.has_active_agent_task || hasAgentInProgressChunk) {
+        stageBadge.textContent = "Agent 翻译中";
+        stageBadge.className = "badge badge-done_external";
       } else if (resumableCount > 0) {
         if (state.activeExtProjectId === d.project_id && state.activeExtStatus === "paused") {
           stageBadge.textContent = "已暂停 / 待续翻";
-        } else if (d.exemplar_chunk_id) {
+        } else if (d.exemplar_chunk_id && state.launchMode === "external") {
           stageBadge.textContent = "已打样 / 待续翻";
         } else {
           stageBadge.textContent = "待续翻";
@@ -2958,11 +3437,15 @@ details.card[open] summary { margin-bottom: 8px; }
       }
     }
 
-    if (extBar) extBar.style.display = "flex";
+    const isAgentMode = state.launchMode === "agent";
+    if (extBar) extBar.style.display = isAgentMode ? "none" : "flex";
 
     if (masterBtn) {
       masterBtn.classList.remove("btn-pause-amber", "btn-resume-emerald", "btn-pausing-muted", "btn-primary");
-      if (active.status === "running") {
+      if (isAgentMode) {
+        masterBtn.style.display = "none";
+        masterBtn.dataset.mode = "hidden";
+      } else if (active.status === "running") {
         masterBtn.style.display = "inline-block";
         masterBtn.disabled = false;
         masterBtn.textContent = "⏸ 暂停翻译";
@@ -2976,7 +3459,7 @@ details.card[open] summary { margin-bottom: 8px; }
         masterBtn.dataset.mode = "pausing";
       } else if (resumableCount > 0) {
         masterBtn.style.display = "inline-block";
-        masterBtn.disabled = false;
+        masterBtn.disabled = agentLocked;
         masterBtn.textContent = "▶ 继续翻译（余 " + resumableCount + " 片）";
         masterBtn.classList.add("btn-resume-emerald");
         masterBtn.dataset.mode = "resume";
@@ -2987,16 +3470,20 @@ details.card[open] summary { margin-bottom: 8px; }
     }
 
     if (retryAbnBtn) {
-      if (abnormalCount > 0) {
+      if (!isAgentMode && abnormalCount > 0) {
         retryAbnBtn.style.display = "inline-block";
-        retryAbnBtn.disabled = active.status === "running" || active.status === "pausing";
+        retryAbnBtn.disabled = agentLocked || active.status === "running" || active.status === "pausing";
         retryAbnBtn.textContent = "批量重翻异常片 (" + abnormalCount + ")";
       } else {
         retryAbnBtn.style.display = "none";
       }
     }
     if (abnHint) {
-      abnHint.style.display = abnormalCount > 0 ? "block" : "none";
+      abnHint.style.display = (!isAgentMode && abnormalCount > 0) ? "block" : "none";
+    }
+    const extAllAbnBtn = $("btnExtAllAbnormal");
+    if (extAllAbnBtn) {
+      extAllAbnBtn.disabled = agentLocked || active.status === "running" || active.status === "pausing";
     }
   }
 
@@ -3024,7 +3511,7 @@ details.card[open] summary { margin-bottom: 8px; }
     const shell = $("chunkMatrixSection");
     const rightPane = $("flywheelRightPane");
     if (!shell) return;
-    const rightVisible = !!(rightPane && rightPane.style.display !== "none");
+    const rightVisible = state.launchMode === "external" && !!(rightPane && rightPane.style.display !== "none");
     const shellWidth = shell.clientWidth || 0;
     shell.classList.toggle("split-wide", rightVisible && shellWidth >= 920);
   }
@@ -3063,6 +3550,13 @@ details.card[open] summary { margin-bottom: 8px; }
     const rightPane = $("flywheelRightPane");
     const body = $("flywheelLanesBody");
     if (!rightPane || !body) return;
+
+    if (state.launchMode !== "external") {
+      rightPane.style.display = "none";
+      state.lastFlywheelSig = "";
+      syncMatrixSplitLayout();
+      return;
+    }
 
     const fw = state.flywheelData;
     const activeTask = state.matrixData && state.matrixData.active_task;
@@ -3531,7 +4025,9 @@ details.card[open] summary { margin-bottom: 8px; }
     const overlay = $("chunkDetailOverlay");
     if (!overlay || !overlay.classList.contains("open")) return;
     const active = getCurrentJobActiveState();
-    const isBusy = active.status === "running" || active.status === "pausing";
+    const extBusy = active.status === "running" || active.status === "pausing";
+    const agentLocked = isCurrentJobAgentLocked();
+    const isBusy = extBusy || agentLocked;
     const cfg = getSelectedExtConfig();
     const hasLead = !!cfg.lead_api_id;
 
@@ -3543,7 +4039,12 @@ details.card[open] summary { margin-bottom: 8px; }
       btnLead.style.display = hasLead ? "inline-block" : "none";
       btnLead.disabled = isBusy || !hasLead;
     }
-    if (warn) warn.style.display = isBusy ? "block" : "none";
+    if (warn) {
+      warn.style.display = isBusy ? "block" : "none";
+      warn.textContent = agentLocked
+        ? "当前任务正由 Agent 翻译中，已锁定外部 API 重翻。"
+        : "后台任务正在运行中，请先暂停任务再触发单片重翻。";
+    }
   }
 
   async function openChunkDetailModal(chunkId) {
@@ -3613,6 +4114,7 @@ details.card[open] summary { margin-bottom: 8px; }
     if (!d) {
       strip.style.display = "none";
       toolbar.style.display = "none";
+      if ($("agentLockBanner")) $("agentLockBanner").style.display = "none";
       if ($("jobExtActionBar")) $("jobExtActionBar").style.display = "none";
       if ($("chunkMatrixSection")) $("chunkMatrixSection").style.display = "none";
       if ($("flywheelRightPane")) $("flywheelRightPane").style.display = "none";
@@ -3620,9 +4122,10 @@ details.card[open] summary { margin-bottom: 8px; }
       if ($("btnPreviewExemplar")) $("btnPreviewExemplar").style.display = "none";
       if ($("btnOpenJobDirInline")) $("btnOpenJobDirInline").style.display = "none";
       closeExemplarPanel();
+      renderAgentGuideStepper();
       $("abnormalCountBadge").textContent = "0";
       $("abnormalCountBadge").className = "badge";
-      listEl.innerHTML = '<div class="empty-state">' + escapeHtml(state.emptyJobHint || "暂无选中的翻译任务") + "</div>";
+      listEl.innerHTML = '<div class="empty-state">' + escapeHtml(state.emptyJobHint || getModeEmptyJobHint()) + "</div>";
       return;
     }
 
@@ -3635,9 +4138,10 @@ details.card[open] summary { margin-bottom: 8px; }
     $("jobProgressText").textContent = pct + "% (" + (d.done_chunks || 0) + "/" + (d.total_chunks || 0) + ")";
     $("jobProgressBar").style.width = Math.min(100, Math.max(0, pct)) + "%";
 
+    const isExtMode = state.launchMode === "external";
     const exBadge = $("jobExemplarBadge");
     if (exBadge) {
-      if (d.exemplar_chunk_id) {
+      if (isExtMode && d.exemplar_chunk_id) {
         exBadge.textContent = "标杆 #" + d.exemplar_chunk_id;
         exBadge.style.display = "inline-block";
       } else {
@@ -3645,16 +4149,18 @@ details.card[open] summary { margin-bottom: 8px; }
       }
     }
     if ($("btnPreviewExemplar")) {
-      const canPreviewEx = !!(d.exemplar_chunk_id || (d.done_chunks || 0) > 0);
+      const canPreviewEx = isExtMode && !!(d.exemplar_chunk_id || (d.done_chunks || 0) > 0);
       $("btnPreviewExemplar").style.display = canPreviewEx ? "inline-block" : "none";
     }
     if ($("btnOpenJobDirInline")) {
-      $("btnOpenJobDirInline").style.display = "none";
+      $("btnOpenJobDirInline").style.display = isExtMode ? "none" : "inline-block";
     }
 
+    renderAgentGuideStepper();
     renderMasterControlBar();
 
     const abnormal = getAbnormalChunks();
+    const agentLocked = isCurrentJobAgentLocked();
     $("abnormalCountBadge").textContent = String(abnormal.length);
     $("abnormalCountBadge").className = "badge " + (abnormal.length > 0 ? "badge-refused" : "badge-done");
 
@@ -3693,7 +4199,7 @@ details.card[open] summary { margin-bottom: 8px; }
           (preview ? '<div class="chunk-preview">' + escapeHtml(preview) + "</div>" : "") +
           '<div class="row-between">' +
             '<button type="button" class="btn btn-sm card-mark-retry-btn" data-cid="' + escapeHtml(c.chunk_id) + '">标记重翻</button>' +
-            '<button type="button" class="btn btn-sm btn-primary card-ext-btn" data-cid="' + escapeHtml(c.chunk_id) + '">外部API补翻</button>' +
+            '<button type="button" class="btn btn-sm btn-primary card-ext-btn" data-cid="' + escapeHtml(c.chunk_id) + '"' + (agentLocked ? " disabled" : "") + ">外部API补翻</button>" +
           "</div>" +
         "</div>"
       );
@@ -4028,6 +4534,7 @@ details.card[open] summary { margin-bottom: 8px; }
     refreshChunkModalBusyState();
 
     if (state.pollTimer) clearInterval(state.pollTimer);
+    stopAgentPoll();
     async function pollOnce() {
       try {
         const st = await callTool("app_jobs", { action: "ext_task", task_id: taskId });
@@ -4060,7 +4567,8 @@ details.card[open] summary { margin-bottom: 8px; }
           state.pollTimer = null;
           state.activeExtCancelling = false;
           const finishedPid = state.activeExtProjectId || String(projectId || "");
-          const shouldSelect = !!(finishedPid && (!state.currentJobId || state.currentJobId === finishedPid));
+          const allowSelectFinished = state.launchMode === "external" || state.showAllJobs;
+          const shouldSelect = !!(finishedPid && allowSelectFinished && (!state.currentJobId || state.currentJobId === finishedPid));
           if (shouldSelect) {
             state.jobManuallyCleared = false;
             state.emptyJobHint = "";
@@ -4093,10 +4601,7 @@ details.card[open] summary { margin-bottom: 8px; }
   document.querySelectorAll(".tab-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {
       const target = btn.getAttribute("data-tab");
-      document.querySelectorAll(".tab-btn").forEach(function (b) { b.classList.remove("active"); });
-      document.querySelectorAll(".tab-panel").forEach(function (p) { p.classList.remove("active"); });
-      btn.classList.add("active");
-      $("tab-" + target).classList.add("active");
+      if (target) switchMainTab(target);
     });
   });
 
@@ -4128,12 +4633,26 @@ details.card[open] summary { margin-bottom: 8px; }
 
   $("btnRefresh").addEventListener("click", refreshAll);
 
-  // Launch Config collapse toggle
+  // Launch Config & Agent Stepper collapse toggles
   $("launchCollapseBar").addEventListener("click", function () {
     state.launchUserToggled = true;
     state.launchCollapsed = !state.launchCollapsed;
     updateLaunchCollapseUI();
   });
+
+  if ($("agentGuideCollapseBar")) {
+    $("agentGuideCollapseBar").addEventListener("click", function () {
+      state.agentGuideCollapsed = !state.agentGuideCollapsed;
+      updateAgentGuideCollapseUI();
+    });
+  }
+
+  if ($("chkShowAllJobs")) {
+    $("chkShowAllJobs").addEventListener("change", function (e) {
+      state.showAllJobs = !!e.target.checked;
+      syncJobsForCurrentModeAndReload();
+    });
+  }
 
   // Launch Config interactions
   function commitLaunchSourcePath() {
@@ -4407,7 +4926,7 @@ details.card[open] summary { margin-bottom: 8px; }
     } else if (target.classList.contains("card-ext-btn")) {
       const apiId = $("extApiSelect").value;
       if (!apiId) {
-        showToast("请先在「外部 API」中配置节点", "danger");
+        showToast("请先在「API 设置」中配置节点", "danger");
         return;
       }
       try {
@@ -4417,7 +4936,15 @@ details.card[open] summary { margin-bottom: 8px; }
           chunk_ids: [cid],
           api_profile_id: apiId
         });
-        if (res.task_id) startPollingExternalTask(res.task_id);
+        if (res && res.rejected) {
+          if (res.reason === "agent_task_active" || !res.task_id) {
+            showToast(res.message || "当前任务正由 Agent 翻译中，已锁定外部 API 写入", "danger");
+            await loadJobDetail();
+            return;
+          }
+          showToast(res.message || "该项目已有正在运行的外部任务，已接入轮询", "info");
+        }
+        if (res.task_id) startPollingExternalTask(res.task_id, state.currentJobId);
       } catch (err) {
         showToast("启动外部补翻失败: " + err.message, "danger");
       }
@@ -4453,7 +4980,7 @@ details.card[open] summary { margin-bottom: 8px; }
     const cfg = getSelectedExtConfig();
     const apiId = $("extApiSelect").value || cfg.api_id;
     if (!apiId) {
-      showToast("请先在「外部 API」中配置节点", "danger");
+      showToast("请先在「API 设置」中配置节点", "danger");
       return;
     }
     try {
@@ -4469,7 +4996,12 @@ details.card[open] summary { margin-bottom: 8px; }
       if (cfg.lead_api_id) payload.lead_api_id = cfg.lead_api_id;
       const res = await callTool("app_jobs", payload);
       if (res && res.rejected) {
-        showToast("该项目已有正在运行的外部任务，已接入轮询", "info");
+        if (res.reason === "agent_task_active" || !res.task_id) {
+          showToast(res.message || "当前任务正由 Agent 翻译中，已锁定外部 API 写入", "danger");
+          await loadJobDetail();
+          return;
+        }
+        showToast(res.message || "该项目已有正在运行的外部任务，已接入轮询", "info");
       }
       if (res && res.task_id) startPollingExternalTask(res.task_id, state.currentJobId);
     } catch (err) {
@@ -4477,18 +5009,7 @@ details.card[open] summary { margin-bottom: 8px; }
     }
   });
 
-  // External API Dual-Mode & Flywheel Controls
-  if ($("launchModeSeg")) {
-    $("launchModeSeg").addEventListener("click", function (e) {
-      const btn = e.target && e.target.closest ? e.target.closest(".seg-btn") : null;
-      if (!btn) return;
-      const mode = btn.getAttribute("data-launch-mode");
-      if (mode !== "agent" && mode !== "external") return;
-      state.launchMode = mode;
-      safeStorageSet("agy_tr_launch_mode", mode);
-      applyLaunchModeUI();
-    });
-  }
+  // External API Flywheel Controls
 
   if ($("extExecModeSeg")) {
     $("extExecModeSeg").addEventListener("click", function (e) {
@@ -4562,7 +5083,7 @@ details.card[open] summary { margin-bottom: 8px; }
   async function launchNewExternalJob(scope) {
     const cfg = getSelectedExtConfig();
     if (!cfg.api_id) {
-      showToast("请先在「外部 API」中配置主力节点", "danger");
+      showToast("请先在「API 设置」中配置主力节点", "danger");
       return;
     }
     const srcPath = normalizeSourcePathInput(($("launchSourcePath") && $("launchSourcePath").value) || state.preset.source_path || "");
@@ -4602,8 +5123,12 @@ details.card[open] summary { margin-bottom: 8px; }
     if (btnPilot) btnPilot.disabled = true;
     try {
       const res = await callTool("app_jobs", payload);
-      if (res && res.rejected && res.task_id) {
-        showToast("该项目已有正在运行的外部任务，已自动接入进度监控", "info");
+      if (res && res.rejected) {
+        if (res.reason === "agent_task_active" || !res.task_id) {
+          showToast(res.message || "当前任务正由 Agent 翻译中，已锁定外部 API 启动", "danger");
+          return;
+        }
+        showToast(res.message || "该项目已有正在运行的外部任务，已自动接入进度监控", "info");
         const existingPid = res.project_id ? String(res.project_id) : state.currentJobId;
         if (existingPid) {
           state.jobManuallyCleared = false;
@@ -4673,9 +5198,13 @@ details.card[open] summary { margin-bottom: 8px; }
 
   async function runCurrentJobExternalScope(scope) {
     if (!state.currentJobId) return;
+    if (isCurrentJobAgentLocked()) {
+      showToast("当前任务正由 Agent 翻译中，已锁定外部 API 写入；切换其他任务可并行。", "danger");
+      return;
+    }
     const cfg = getSelectedExtConfig();
     if (!cfg.api_id) {
-      showToast("请先在「外部 API」中配置主力节点", "danger");
+      showToast("请先在「API 设置」中配置主力节点", "danger");
       return;
     }
     try {
@@ -4705,8 +5234,13 @@ details.card[open] summary { margin-bottom: 8px; }
       };
       if (cfg.lead_api_id) payload.lead_api_id = cfg.lead_api_id;
       const res = await callTool("app_jobs", payload);
-      if (res && res.rejected && res.task_id) {
-        showToast("该项目已有运行中的外部任务，已自动接入进度监控", "info");
+      if (res && res.rejected) {
+        if (res.reason === "agent_task_active" || !res.task_id) {
+          showToast(res.message || "当前任务正由 Agent 翻译中，已锁定外部 API 写入", "danger");
+          await loadJobDetail();
+          return;
+        }
+        showToast(res.message || "该项目已有运行中的外部任务，已自动接入进度监控", "info");
         startPollingExternalTask(res.task_id, state.currentJobId);
         return;
       }
@@ -4911,6 +5445,11 @@ details.card[open] summary { margin-bottom: 8px; }
 
   async function retranslateSingleChunkFromModal(useLead) {
     if (!state.currentJobId || !state.chunkModalCid) return;
+    if (isCurrentJobAgentLocked()) {
+      refreshChunkModalBusyState();
+      showToast("当前任务正由 Agent 翻译中，已锁定外部 API 重翻", "danger");
+      return;
+    }
     const active = getCurrentJobActiveState();
     if (active.status === "running" || active.status === "pausing") {
       refreshChunkModalBusyState();
@@ -4934,8 +5473,13 @@ details.card[open] summary { margin-bottom: 8px; }
         concurrency: 1
       };
       const res = await callTool("app_jobs", payload);
-      if (res && res.rejected && res.task_id) {
-        showToast("该项目已有活跃任务，请先暂停后再重翻", "info");
+      if (res && res.rejected) {
+        if (res.reason === "agent_task_active" || !res.task_id) {
+          showToast(res.message || "当前任务正由 Agent 翻译中，已锁定外部 API 重翻", "danger");
+          await loadJobDetail();
+          return;
+        }
+        showToast(res.message || "该项目已有活跃任务，请先暂停后再重翻", "info");
         startPollingExternalTask(res.task_id, state.currentJobId);
         return;
       }
@@ -5550,6 +6094,9 @@ details.card[open] summary { margin-bottom: 8px; }
       const abnBadge = abn > 0
         ? '<span class="badge badge-danger">异常 ' + abn + "</span>"
         : "";
+      const modeBadge = j.job_mode === "external"
+        ? '<span class="badge badge-done_external">API</span>'
+        : '<span class="badge">Agent</span>';
       const exportTag = j.has_export
         ? '<span class="badge badge-success">含译文</span>'
         : '<span class="muted">未导出</span>';
@@ -5558,6 +6105,7 @@ details.card[open] summary { margin-bottom: 8px; }
         '<div class="job-card ' + info.cls + '" data-job-id="' + escapeHtml(j.project_id) + '">' +
           '<div class="job-card-head">' +
             '<div class="row" style="gap:5px;min-width:0;">' +
+              modeBadge +
               '<span class="badge ' + info.badgeCls + '">' + escapeHtml(info.label) + "</span>" +
               abnBadge +
             "</div>" +
@@ -5680,15 +6228,19 @@ details.card[open] summary { margin-bottom: 8px; }
     const target = e.target;
     if (!target) return;
 
-    // Clicking job card body opens that job in Tab 1 detail view for resume / abnormal retry
+    // Clicking job card body opens that job in its corresponding mode tab
     if (target.closest && target.closest(".job-card-body") && !target.closest("button")) {
       const card = target.closest(".job-card");
       const jid = card && card.dataset ? card.dataset.jobId : "";
       if (jid) {
+        const jobObj = state.jobs.find(function (j) { return j.project_id === jid; });
+        const targetTab = (jobObj && jobObj.job_mode === "agent") ? "agent" : "external";
+        state.jobManuallyCleared = false;
+        state.emptyJobHint = "";
         state.currentJobId = jid;
-        if ($("jobSelect")) $("jobSelect").value = jid;
         closeJobsArchiveView();
-        switchMainTab("launch");
+        switchMainTab(targetTab, true);
+        syncJobsUI(state.jobs, jid);
         await loadJobDetail();
       }
       return;
@@ -5783,10 +6335,10 @@ details.card[open] summary { margin-bottom: 8px; }
     }
   }
 
-  // Restore persisted launch mode & external API strategy preferences
+  // Restore persisted launch mode & external API strategy preferences (default: API 直翻)
   (function restoreLocalPrefs() {
-    const savedMode = safeStorageGet("agy_tr_launch_mode", "agent");
-    state.launchMode = savedMode === "external" ? "external" : "agent";
+    const savedMode = safeStorageGet("agy_tr_work_mode_v14", "external");
+    state.launchMode = savedMode === "agent" ? "agent" : "external";
     const savedExec = safeStorageGet("agy_tr_ext_strategy_v2", "epoch");
     state.extExecMode = savedExec === "concurrent" ? "concurrent" : "epoch";
     const savedConc = parseInt(safeStorageGet("agy_tr_ext_concurrency", "3"), 10);
@@ -5794,7 +6346,7 @@ details.card[open] summary { margin-bottom: 8px; }
     state.extEpochMultiLane = safeStorageGet("agy_tr_ext_epoch_multi_lane", "0") === "1";
     const savedMaxLanes = parseInt(safeStorageGet("agy_tr_ext_epoch_max_lanes", "3"), 10);
     state.extEpochMaxLanes = !isNaN(savedMaxLanes) ? Math.max(2, Math.min(4, savedMaxLanes)) : 3;
-    applyLaunchModeUI();
+    switchMainTab(state.launchMode, true);
     applyExtExecModeUI();
   })();
 

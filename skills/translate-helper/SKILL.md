@@ -20,6 +20,7 @@ description: >-
    - 若项目存在用户预确认规范（`guide_source == "user_provided"`，来自侧边栏开局预设、全局规范库、作品档案或对话提供的 `guide_path`/`guide_text`），**严禁篡改、覆盖或削弱其中的人称代词、角色人设定位、敬语落差与称谓矩阵**。
    - **防粘连门禁（`preset_stale: true`）**：当 `init_sample` 返回 `preset_stale: true`（侧边栏未开启或失活超过 25 秒但残余旧预设）时，**必须立即停住**，向用户展示返回的 `stale_preset_summary` 并询问沿用（`use_stale_preset: true`）还是忽略（`ignore_stale_preset: true`），**绝不盲目开翻或静默注入**。
    - **缺省规范门禁（`awaiting_style_guide: true`）**：当 `init_sample` 返回 `awaiting_style_guide: true`（未选任何规范且「允许模型自动提炼规范」处于关闭状态）时，**必须立即停住**，请用户在右侧边栏勾选/填写规范、在对话中直接提供规范，或明确确认开启自动提炼（`auto_extract: true`），**绝不擅自开翻**。
+   - **外部任务互斥提示（`rejected: true` & `reason: "external_task_active"`）**：若 `translate_job_run` 返回 `rejected: true` 且 `reason == "external_task_active"`，直接告知用户该任务正在外部 API 直翻中，请先在面板暂停后再由 Agent 接手（不同任务可正常并行），**不要强行重试或覆盖**。
 2. **主对话零污染原则**：
    - 第 3 步批翻期间，主对话仅作纯调度器：**严禁读取原文切片、严禁在主对话打印译文正文**。
 3. **禁双倍输出铁律（最严格）**：
@@ -38,6 +39,7 @@ description: >-
 
 1. 获取用户指定的 `source_path`（可选：`guide_path`、`guide_text`、`style_guide_ids`、`work_project_id`、`glossary_path`、`project_id`）。
    - **侧边栏选文件免追问**：当用户在对话中直接发起翻译（例如说“开始翻译”）而未贴出文件路径时，**无需追问路径**，直接调用 `translate_job_run(action="init_sample")`（省略 `source_path`），由后端自动读取右侧边栏已选好的本地路径（同样受 25 秒侧边栏存活门禁保护，且成功建单后自动单次清空）。
+   - **快捷直达试翻**：若用户已在面板选好待翻文件与规范并直接要求「开始试翻 x 片」，先调用 `init_sample` 自动加载面板预设规则；若规则已就绪（如返回 `skip_save_rules: true` 或已有规则）则直接衔接 `pilot_step(count=x)`，无需中途停顿再问。
 2. 直接调用 `init_sample`（后端会自动检测右侧边栏存活心跳与 `launch_preset.json` 的四档优先级）：
    ```json
    translate_job_run({

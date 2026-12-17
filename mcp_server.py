@@ -80,6 +80,7 @@ def _tool_result(
     apply_32kb_guard: bool = False,
     overflow_dir: Optional[Path] = None,
     is_error: bool = False,
+    include_structured: bool = True,
 ) -> Dict[str, Any]:
     data = payload
     if apply_32kb_guard:
@@ -88,11 +89,12 @@ def _tool_result(
             limit_bytes=MAX_PAYLOAD_BYTES,
             overflow_dir=overflow_dir,
         )
-    text = json.dumps(data, ensure_ascii=False)
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     res: Dict[str, Any] = {
         "content": [{"type": "text", "text": text}],
-        "structuredContent": data,
     }
+    if include_structured:
+        res["structuredContent"] = data
     if is_error:
         res["isError"] = True
     return res
@@ -403,7 +405,7 @@ class TranslateMCPServer:
                 "ready": True,
                 "job_count": len(self.engine.list_jobs()),
             }
-            return _tool_result(payload)
+            return _tool_result(payload, include_structured=False)
 
         if action == "list_style_guides":
             guides = self.engine.list_style_guides(include_content=False)
@@ -420,7 +422,7 @@ class TranslateMCPServer:
                     for g in guides
                 ],
             }
-            return _tool_result(payload, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(payload, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "list_projects":
             projects = self.engine.list_work_projects()
@@ -429,7 +431,7 @@ class TranslateMCPServer:
                 "count": len(projects),
                 "projects": projects,
             }
-            return _tool_result(payload, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(payload, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "apply_style_guides":
             project_id = args.get("project_id")
@@ -446,7 +448,7 @@ class TranslateMCPServer:
                 project_id=str(project_id),
                 style_guide_ids=list(raw_ids or []),
             )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action in ("init_sample", "init"):
             source_path = args.get("source_path")
@@ -478,7 +480,7 @@ class TranslateMCPServer:
                 use_stale_preset=bool(args.get("use_stale_preset", False)),
                 auto_extract=auto_extract_arg,
             )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "save_rules":
             project_id = args.get("project_id")
@@ -499,7 +501,7 @@ class TranslateMCPServer:
                 source_lang=args.get("source_lang"),
                 target_lang=args.get("target_lang"),
             )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "pilot_step":
             project_id = args.get("project_id")
@@ -513,7 +515,7 @@ class TranslateMCPServer:
                 count=int(args.get("count", 3)),
                 reset=bool(args.get("reset", False)),
             )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "approve_pilot":
             project_id = args.get("project_id")
@@ -523,7 +525,7 @@ class TranslateMCPServer:
                 str(project_id),
                 fetch_next=bool(args.get("fetch_next", False)),
             )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "translate_step":
             project_id = args.get("project_id")
@@ -536,7 +538,7 @@ class TranslateMCPServer:
                 translated_text=args.get("translated_text"),
                 include_style_guide=bool(args.get("include_style_guide", True)),
             )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "get_status":
             project_id = args.get("project_id")
@@ -547,7 +549,7 @@ class TranslateMCPServer:
                     project_id=str(project_id),
                     heal_stalled=bool(args.get("heal_stalled", True)),
                 )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "export_text":
             project_id = args.get("project_id")
@@ -561,7 +563,7 @@ class TranslateMCPServer:
                 output_path=out_path,
                 include_anchors=bool(args.get("include_anchors", True)),
             )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         if action == "sync_glossary_diff":
             raw_diff = args.get("glossary_diff")
@@ -577,7 +579,7 @@ class TranslateMCPServer:
                 work_project_id=args.get("work_project_id"),
                 overwrite_conflicts=bool(args.get("overwrite_conflicts", False)),
             )
-            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir)
+            return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
         raise ValueError(f"Unsupported translate_job_run action: {action}")
 

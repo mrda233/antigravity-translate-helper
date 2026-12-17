@@ -93,6 +93,9 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertIn("result", resp)
         return resp["result"]
 
+    def _payload(self, res: dict) -> dict:
+        return json.loads(res["content"][0]["text"])
+
     def test_single_llm_tool_visibility_and_name_length_red_lines(self):
         resp = self.server.process_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = resp["result"]["tools"]
@@ -143,7 +146,8 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
 
     def test_translate_job_run_full_routing_and_32kb_guard(self):
         panel = self._call("translate_job_run", {})
-        self.assertEqual(panel["structuredContent"]["action"], "open_panel")
+        self.assertNotIn("structuredContent", panel)
+        self.assertEqual(self._payload(panel)["action"], "open_panel")
 
         init_res = self._call(
             "translate_job_run",
@@ -157,7 +161,8 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
             },
         )
         self.assertFalse(init_res.get("isError", False))
-        self.assertEqual(init_res["structuredContent"]["guide_source"], "user_provided")
+        self.assertNotIn("structuredContent", init_res)
+        self.assertEqual(self._payload(init_res)["guide_source"], "user_provided")
 
         save_res = self._call(
             "translate_job_run",
@@ -169,30 +174,31 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
                 "glossary": [{"src": "妃愛", "dst": "妃爱", "info": "妹妹"}],
             },
         )
-        self.assertEqual(save_res["structuredContent"]["next_action"], "wait_user_confirm_and_switch_model")
+        self.assertEqual(self._payload(save_res)["next_action"], "wait_user_confirm_and_switch_model")
 
         p0 = self._call("translate_job_run", {"action": "pilot_step", "project_id": "mcp_demo", "count": 1})
-        cid0 = p0["structuredContent"]["chunk_id"]
+        p0_data = self._payload(p0)
+        cid0 = p0_data["chunk_id"]
         p1 = self._call(
             "translate_job_run",
             {
                 "action": "pilot_step",
                 "project_id": "mcp_demo",
                 "chunk_id": cid0,
-                "translated_text": p0["structuredContent"]["source_text"].replace("お兄ちゃん", "哥哥"),
+                "translated_text": p0_data["source_text"].replace("お兄ちゃん", "哥哥"),
             },
         )
-        self.assertEqual(p1["structuredContent"]["next_action"], "pilot_ready_for_review")
+        self.assertEqual(self._payload(p1)["next_action"], "pilot_ready_for_review")
         app_res = self._call("translate_job_run", {"action": "approve_pilot", "project_id": "mcp_demo"})
-        self.assertIn(cid0, app_res["structuredContent"]["promoted_chunk_ids"])
+        self.assertIn(cid0, self._payload(app_res)["promoted_chunk_ids"])
 
         st0 = self._call("translate_job_run", {"action": "translate_step", "project_id": "mcp_demo", "volume_index": 0})
-        self.assertEqual(st0["structuredContent"]["next_action"], "translate")
+        self.assertEqual(self._payload(st0)["next_action"], "translate")
         status = self._call("translate_job_run", {"action": "get_status", "project_id": "mcp_demo"})
-        self.assertIn("progress_pct", status["structuredContent"])
+        self.assertIn("progress_pct", self._payload(status))
 
         exp = self._call("translate_job_run", {"action": "export_text", "project_id": "mcp_demo"})
-        self.assertTrue(Path(exp["structuredContent"]["output_path"]).exists())
+        self.assertTrue(Path(self._payload(exp)["output_path"]).exists())
 
         # Fast-path keeps oversized user_provided init_sample <= 2 KB, while first pilot_step triggers 32 KB guard
         huge_guide = "# 巨型规范\n" + ("这是超长翻译规范内容。" * 2000)
@@ -205,15 +211,16 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
                 "guide_text": huge_guide,
             },
         )
-        self.assertTrue(fast_init["structuredContent"].get("skip_save_rules"))
+        self.assertTrue(self._payload(fast_init).get("skip_save_rules"))
         self.assertLessEqual(len(fast_init["content"][0]["text"].encode("utf-8")), 2048)
 
         big_res = self._call(
             "translate_job_run",
             {"action": "pilot_step", "project_id": "mcp_big", "count": 1},
         )
-        self.assertTrue(big_res["structuredContent"].get("truncated"))
-        self.assertTrue(Path(big_res["structuredContent"]["payload_path"]).exists())
+        big_data = self._payload(big_res)
+        self.assertTrue(big_data.get("truncated"))
+        self.assertTrue(Path(big_data["payload_path"]).exists())
         self.assertLessEqual(len(big_res["content"][0]["text"].encode("utf-8")), 32 * 1024)
 
     def test_app_ping_liveness_gate_presets_and_sync_glossary_diff(self):
@@ -249,7 +256,7 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertEqual(len(app_plist), 1)
         self.assertNotIn("style_guide_md", app_plist[0])
         self.assertNotIn("glossary", app_plist[0])
-        llm_plist = self._call("translate_job_run", {"action": "list_projects"})["structuredContent"]
+        llm_plist = self._payload(self._call("translate_job_run", {"action": "list_projects"}))
         self.assertEqual(llm_plist["count"], 1)
 
         # 2. Save launch preset via app_launch
@@ -267,10 +274,10 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         )
 
         # 3. Without app_ping -> preset_stale=True
-        stale_res = self._call(
+        stale_res = self._payload(self._call(
             "translate_job_run",
             {"action": "init_sample", "source_path": str(self.src_file), "project_id": "job_stale_1"},
-        )["structuredContent"]
+        ))
         self.assertTrue(stale_res.get("preset_stale"))
         self.assertEqual(stale_res["stale_preset_summary"]["project_id"], "proj_alpha")
 
@@ -283,18 +290,18 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         # 5. Simulate expired heartbeat (> 25s) -> preset_stale=True again
         self.server._last_ui_ping_ts = time.time() - 30.0
         self.assertFalse(self.server.is_ui_alive())
-        stale_res2 = self._call(
+        stale_res2 = self._payload(self._call(
             "translate_job_run",
             {"action": "init_sample", "source_path": str(self.src_file), "project_id": "job_stale_2"},
-        )["structuredContent"]
+        ))
         self.assertTrue(stale_res2.get("preset_stale"))
 
         # 6. Fresh ping -> init_sample succeeds, concatenates in order, binds glossary, clears supplementary
         self._call("app_ping", {})
-        ok_init = self._call(
+        ok_init = self._payload(self._call(
             "translate_job_run",
             {"action": "init_sample", "source_path": str(self.src_file), "project_id": "job_live"},
-        )["structuredContent"]
+        ))
         self.assertEqual(ok_init["guide_source"], "user_provided")
         self.assertTrue(ok_init["skip_save_rules"])
         self.assertEqual(ok_init["next_action"], "ready_for_trial")
@@ -305,10 +312,10 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(ok_init, ensure_ascii=False).encode("utf-8")), 2048)
 
         # First pilot_step (chunk_id=None) injects full concatenated style_guide_md once
-        p1 = self._call(
+        p1 = self._payload(self._call(
             "translate_job_run",
             {"action": "pilot_step", "project_id": "job_live", "count": 2},
-        )["structuredContent"]
+        ))
         self.assertIn("保持第一人称稳定", p1["style_guide_md"])
         self.assertIn("妃爱称主角为哥哥", p1["style_guide_md"])
         self.assertIn("保留尾音", p1["style_guide_md"])
@@ -318,7 +325,7 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertEqual(after_preset["supplementary_guide"], "")
 
         # 7. sync_glossary_diff via translate_job_run
-        diff = self._call(
+        diff = self._payload(self._call(
             "translate_job_run",
             {
                 "action": "sync_glossary_diff",
@@ -328,7 +335,7 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
                     {"src": "華乃", "dst": "华乃", "info": "学妹"},
                 ],
             },
-        )["structuredContent"]
+        ))
         self.assertEqual(diff["unchanged_count"], 1)
         self.assertEqual(diff["added_count"], 1)
         self.assertEqual(diff["conflict_count"], 0)
@@ -336,10 +343,10 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
 
         # 8. Clear preset -> awaiting_style_guide=True when auto_extract=False
         self._call("app_launch", {"action": "clear"})
-        wait_res = self._call(
+        wait_res = self._payload(self._call(
             "translate_job_run",
             {"action": "init_sample", "source_path": str(self.src_file), "project_id": "job_empty"},
-        )["structuredContent"]
+        ))
         self.assertTrue(wait_res.get("awaiting_style_guide"))
 
     def test_app_jobs_and_apis_non_blocking_external_translate(self):
@@ -454,12 +461,22 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertIn("--host-top-inset", html_text)
         self.assertIn("execCommand", html_text)
         self.assertIn("Escape", html_text)
-        for tab_label in ("开局与补翻", "全局规范库", "作品与词库", "外部 API"):
+        for tab_label in ("API 直翻", "Agent 精翻", "规范与词库", "API 设置"):
             self.assertIn(tab_label, html_text)
         for tool_name in ("app_ping", "app_guides", "app_projects", "app_launch", "app_jobs", "app_apis"):
             self.assertIn(tool_name, html_text, f"Missing tool reference in UI: {tool_name}")
-        for ui_marker in ("launchSourcePath", "btnPickSourceFile", "pick_file", "launchSourceStatus"):
-            self.assertIn(ui_marker, html_text, f"Missing source picker UI marker: {ui_marker}")
+        for ui_marker in (
+            "launchSourcePath",
+            "btnPickSourceFile",
+            "pick_file",
+            "launchSourceStatus",
+            "chkShowAllJobs",
+            "agentGuideCard",
+            "tab-rules",
+            "rules-split-grid",
+            "agentLockBanner",
+        ):
+            self.assertIn(ui_marker, html_text, f"Missing UI marker: {ui_marker}")
 
     def test_app_launch_pick_file_and_optional_init_source_path(self):
         # 1. pick_file via app_launch saves source_path and returns metadata
@@ -473,19 +490,19 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertTrue(pick_res["has_preset"])
 
         # 2. Without app_ping -> init_sample omitting source_path is blocked by stale gate
-        stale = self._call(
+        stale = self._payload(self._call(
             "translate_job_run",
             {"action": "init_sample", "project_id": "mcp_stale_src", "auto_extract": True},
-        )["structuredContent"]
+        ))
         self.assertTrue(stale.get("preset_stale"))
         self.assertEqual(stale["stale_preset_summary"]["source_path"], str(self.src_file))
 
         # 3. With fresh app_ping -> init_sample omitting source_path inherits preset and clears it after creation
         self._call("app_ping", {})
-        ok_res = self._call(
+        ok_res = self._payload(self._call(
             "translate_job_run",
             {"action": "init_sample", "project_id": "mcp_live_src", "auto_extract": True},
-        )["structuredContent"]
+        ))
         self.assertEqual(ok_res["source_path"], str(self.src_file.resolve()))
         self.assertTrue(ok_res["source_path_from_preset"])
         self.assertIn(str(self.src_file.resolve()), ok_res["source_echo"])
@@ -496,10 +513,10 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertFalse(after["exists"])
 
         # 4. Calling init_sample again without source_path returns missing_source_path
-        missing = self._call(
+        missing = self._payload(self._call(
             "translate_job_run",
             {"action": "init_sample", "project_id": "mcp_no_src", "auto_extract": True},
-        )["structuredContent"]
+        ))
         self.assertTrue(missing.get("missing_source_path"))
 
         # 5. pick_file cancel returns canceled=True without error
@@ -770,6 +787,63 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertTrue(Path(sc["path"]).exists())
         self.assertIn("ツンデレ -> 傲娇（角色属性）", sc["text"])
         self.assertIn("お兄ちゃん -> 哥哥", sc["text"])
+
+    def test_mcp_job_mode_and_mutual_exclusion_passthrough(self):
+        # 1. init_sample via translate_job_run -> job_mode == "agent"
+        init_res = self._payload(self._call(
+            "translate_job_run",
+            {
+                "action": "init_sample",
+                "source_path": str(self.src_file),
+                "project_id": "mcp_mutex_job",
+                "guide_text": "# 规范\n自然翻译。",
+                "target_chars": 200,
+                "max_chars": 320,
+            },
+        ))
+        self.assertEqual(init_res["job_mode"], "agent")
+
+        # 2. pilot_step sets chunk in_progress -> app_jobs(detail) exposes has_active_agent_task=True & job_mode="agent"
+        p0 = self._payload(self._call(
+            "translate_job_run",
+            {"action": "pilot_step", "project_id": "mcp_mutex_job", "count": 1},
+        ))
+        self.assertEqual(p0["next_action"], "translate_pilot")
+
+        detail = self._call("app_jobs", {"action": "detail", "project_id": "mcp_mutex_job"})["structuredContent"]
+        self.assertEqual(detail["job_mode"], "agent")
+        self.assertTrue(detail["has_active_agent_task"])
+        self.assertIn(p0["chunk_id"], detail["active_agent_task"]["chunk_ids"])
+
+        jobs = self._call("app_jobs", {"action": "list_jobs"})["structuredContent"]["jobs"]
+        self.assertEqual(jobs[0]["job_mode"], "agent")
+
+        # 3. app_jobs(ext_translate) on active agent job is rejected with agent_task_active
+        self._call(
+            "app_apis",
+            {
+                "action": "save",
+                "profile": {
+                    "id": "ep_mutex",
+                    "name": "Mutex API",
+                    "base_url": self.base_url,
+                    "model": "mock-model",
+                    "api_key": "KEY",
+                    "is_default": True,
+                },
+            },
+        )
+        rej = self._call(
+            "app_jobs",
+            {
+                "action": "ext_translate",
+                "project_id": "mcp_mutex_job",
+                "scope": "pending",
+                "api_id": "ep_mutex",
+            },
+        )["structuredContent"]
+        self.assertTrue(rej["rejected"])
+        self.assertEqual(rej["reason"], "agent_task_active")
 
 
 if __name__ == "__main__":

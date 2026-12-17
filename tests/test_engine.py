@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import socketserver
 import subprocess
 import sys
@@ -26,12 +27,15 @@ from translator_engine import (  # noqa: E402
     DEFAULT_TARGET_CHARS,
     MAX_UNCLOSED_QUOTE_LINES,
     TranslatorEngine,
+    _clean_external_output,
+    _normalize_chat_url,
     atomic_write_json,
     chunk_text,
     enforce_payload_limit,
     evaluate_translation,
     inspect_source_path,
     match_glossary_for_chunk,
+    merge_layered_glossary,
     normalize_source_path,
     parse_atomic_units,
     parse_glossary,
@@ -513,17 +517,21 @@ class TestExternalAPIMockAndGuards(unittest.TestCase):
         self.assertEqual(task_res["status"], "done")
         self.assertEqual(task_res["completed"], ["0"])
 
-        # Verify request carried style guide & matched glossary
+        # Verify request carried static style guide & full static glossary in system prompt (not per-chunk user)
         self.assertTrue(_MockOpenAIHandler.captured_requests)
         sent_msgs = _MockOpenAIHandler.captured_requests[-1]["body"]["messages"]
         self.assertIn("保持妹妹撒娇口吻", sent_msgs[0]["content"])
-        self.assertIn("妃愛 => 妃爱", sent_msgs[1]["content"])
+        self.assertIn("妃愛 => 妃爱", sent_msgs[0]["content"])
+        self.assertNotIn("<glossary>", sent_msgs[1]["content"])
 
-        # Verify persisted checkpoint state
+        # Verify persisted checkpoint state uses real evaluated status + translated_by + auto-export
         detail = self.engine.get_job_detail("proj_ext")
-        self.assertEqual(detail["chunks"][0]["status"], "done_external")
+        self.assertEqual(detail["chunks"][0]["status"], "done")
         self.assertEqual(detail["chunks"][0]["provider"], "external:local_mock")
+        self.assertEqual(detail["chunks"][0]["translated_by"], "external")
         self.assertEqual(detail["stage"], "completed")
+        self.assertTrue(task_res.get("exported_path"))
+        self.assertTrue(Path(task_res["exported_path"]).is_file())
 
     def test_payload_32kb_guard_and_atomic_write_cleanliness(self):
         small = {"ok": True, "msg": "hello"}
@@ -1275,6 +1283,1350 @@ class TestDualLayerPresetsAndGlossarySync(unittest.TestCase):
         self.assertTrue(src_b.exists())
         self.assertEqual(len(self.engine.list_style_guides()), 1)
         self.assertEqual(self.engine.get_work_project("wp_keep")["glossary_count"], 1)
+
+
+class _ProgrammableOpenAIHandler(http.server.BaseHTTPRequestHandler):
+    """Programmable local mock HTTP handler for testing the 4-stage external flywheel."""
+
+    lock = threading.Lock()
+    handler_fn = None
+    captured: list = []
+
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw_body)
+        except json.JSONDecodeError:
+            body = {}
+        auth = self.headers.get("Authorization", "")
+        rec = {
+            "path": self.path,
+            "auth": auth,
+            "body": body,
+            "started_at": time.monotonic(),
+        }
+        with self.__class__.lock:
+            self.__class__.captured.append(rec)
+
+        status_code = 200
+        reply = "OK"
+        fn = self.__class__.handler_fn
+        if callable(fn):
+            res = fn(self.path, auth, body)
+            if isinstance(res, tuple):
+                status_code, reply = res
+            else:
+                reply = str(res)
+
+        rec["finished_at"] = time.monotonic()
+
+        if status_code != 200:
+            payload = json.dumps({"error": {"message": str(reply)}}, ensure_ascii=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except OSError:
+                pass
+            return
+
+        resp = {
+            "id": "chatcmpl-prog",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}}],
+        }
+        payload = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except OSError:
+            pass
+
+
+class TestExternalAutoTranslateFlywheel(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = _ThreadingHTTPServer(("127.0.0.1", 0), _ProgrammableOpenAIHandler)
+        cls.port = cls.server.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}/v1"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.engine = TranslatorEngine(data_dir=self.root / "PLUGIN_DATA")
+        self.engine._retry_base_delay = 0.05
+        _ProgrammableOpenAIHandler.captured = []
+        _ProgrammableOpenAIHandler.handler_fn = None
+
+        self.engine.save_api_config(
+            {
+                "id": "main_api",
+                "name": "Main Permissive API",
+                "base_url": self.base_url,
+                "model": "main-model",
+                "api_key": "MAIN_KEY",
+                "timeout_sec": 120,
+                "is_default": True,
+            }
+        )
+        self.engine.save_api_config(
+            {
+                "id": "lead_api",
+                "name": "Lead High-Quality API",
+                "base_url": self.base_url + "/chat/completions/",
+                "model": "lead-model",
+                "api_key": "LEAD_KEY",
+                "timeout_sec": 180,
+                "is_default": False,
+            }
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _create_multi_chunk_project(self, project_id: str, chunk_texts: list[str], guide_text: str = "# Guide\n保留角色语气。\n"):
+        """Helper to initialize a project with exact deterministic chunks."""
+        src = self.root / f"{project_id}.txt"
+        full_text = "\n\n".join(chunk_texts) + "\n"
+        src.write_text(full_text, encoding="utf-8")
+        # Use target_chars/max_chars small enough or write chunks directly after init_sample
+        self.engine.init_sample(
+            source_path=str(src),
+            project_id=project_id,
+            guide_text=guide_text,
+            target_chars=50000,
+            max_chars=60000,
+        )
+        p = self.engine._paths(project_id)
+        chunks_doc = translator_engine.read_json(p["chunks"])
+        checkpoint = translator_engine.read_json(p["checkpoint"])
+        now = int(time.time())
+        new_chunks = []
+        new_cp_chunks = {}
+        for idx, txt in enumerate(chunk_texts):
+            cid = str(idx)
+            new_chunks.append(
+                {
+                    "chunk_id": cid,
+                    "index": idx,
+                    "volume_index": 0,
+                    "source_text": txt,
+                    "char_count": len(txt),
+                    "dialogue_density": 0.5,
+                }
+            )
+            new_cp_chunks[cid] = {
+                "status": "pending",
+                "text": "",
+                "provider": "",
+                "len_ratio": 0.0,
+                "reason": "",
+                "attempts": 0,
+                "updated_at": now,
+            }
+        chunks_doc["chunks"] = new_chunks
+        chunks_doc["total_chunks"] = len(new_chunks)
+        checkpoint["chunks"] = new_cp_chunks
+        atomic_write_json(p["chunks"], chunks_doc)
+        atomic_write_json(p["checkpoint"], checkpoint)
+        return project_id
+
+    def test_url_normalization_clean_output_and_static_system_prefix_identity(self):
+        # 1. URL normalization cases
+        self.assertEqual(
+            _normalize_chat_url("https://api.example.com/v1"),
+            "https://api.example.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            _normalize_chat_url("https://api.example.com/v1/"),
+            "https://api.example.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            _normalize_chat_url("https://api.example.com/v1/chat/completions"),
+            "https://api.example.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            _normalize_chat_url("https://api.example.com/v1/chat/completions/"),
+            "https://api.example.com/v1/chat/completions",
+        )
+        self.assertEqual(_normalize_chat_url(""), "")
+
+        # Verify test_external_api does NOT double-append /chat/completions
+        _ProgrammableOpenAIHandler.handler_fn = lambda path, auth, body: "OK"
+        t_res = self.engine.test_external_api(
+            {"base_url": self.base_url + "/chat/completions/", "model": "m", "api_key": "K"}
+        )
+        self.assertTrue(t_res["ok"])
+        self.assertEqual(_ProgrammableOpenAIHandler.captured[-1]["path"], "/v1/chat/completions")
+
+        # 2. _clean_external_output stripping <think> and code fences
+        raw_1 = "<think>\nInternal reasoning about tone.\n</think>\n\n```markdown\n【妃爱】\n「哥哥，早上好！」\n```"
+        self.assertEqual(_clean_external_output(raw_1), "【妃爱】\n「哥哥，早上好！」")
+        raw_2 = "reasoning without open tag</think>\n```text\n第一行\n第二行\n```"
+        self.assertEqual(_clean_external_output(raw_2), "第一行\n第二行")
+        raw_3 = "【华乃】\n「前辈，请喝茶。」"
+        self.assertEqual(_clean_external_output(raw_3), raw_3)
+
+        # 3. Byte-identical static system prompt across chunks + >4000 char style guide preserved
+        long_guide = "# 权威译风规范\n" + ("重要规则条款内容保留。\n" * 450) + "UNIQUE_TAIL_MARKER_6000"
+        self.assertGreater(len(long_guide), 5000)
+        pid = self._create_multi_chunk_project(
+            "proj_static_sys",
+            [
+                "【妃愛】\n「お兄ちゃん、学校へ行く時間だよ！遅刻しちゃうよ！」\n",
+                "【華乃】\n「先輩、生徒会室で新しい企画書を確認していただけますか？」\n",
+                "【詩桜】\n「ふふ、みんな今日も元気そうで何よりね。さあ始めましょう。」\n",
+            ],
+            guide_text=long_guide,
+        )
+        self.engine.import_glossary(
+            pid,
+            json.dumps({"妃愛": "妃爱", "華乃": "华乃", "詩桜": "诗樱"}, ensure_ascii=False),
+        )
+
+        _ProgrammableOpenAIHandler.captured = []
+        _ProgrammableOpenAIHandler.handler_fn = (
+            lambda path, auth, body: "<think>thinking</think>\n```text\n【译文】\n「这是一段长度合理且忠实保留语气的完整中文译文内容。」\n```"
+        )
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            use_exemplar=False,
+            timeout_override=5.0,
+        )
+        st = self.engine.wait_external_task(disp["task_id"], timeout=5.0)
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(len(_ProgrammableOpenAIHandler.captured), 3)
+
+        sys_prompts = [r["body"]["messages"][0]["content"] for r in _ProgrammableOpenAIHandler.captured]
+        self.assertEqual(sys_prompts[0], sys_prompts[1])
+        self.assertEqual(sys_prompts[1], sys_prompts[2])
+        self.assertIn("UNIQUE_TAIL_MARKER_6000", sys_prompts[0])
+        for term in ("妃愛 => 妃爱", "華乃 => 华乃", "詩桜 => 诗樱"):
+            self.assertIn(term, sys_prompts[0])
+        # Dynamic glossary must NEVER appear in user messages
+        for r in _ProgrammableOpenAIHandler.captured:
+            self.assertNotIn("<glossary>", r["body"]["messages"][-1]["content"])
+
+    def test_legacy_done_external_compatibility(self):
+        pid = self._create_multi_chunk_project(
+            "proj_legacy_ext",
+            [
+                "【妃愛】\n「お兄ちゃん、テストだよ！」\n",
+                "【華乃】\n「先輩、こんにちは！」\n",
+            ],
+        )
+        p = self.engine._paths(pid)
+        cp = translator_engine.read_json(p["checkpoint"])
+        cp["chunks"]["0"]["status"] = "done_external"
+        cp["chunks"]["0"]["text"] = "【妃爱】\n「哥哥，这是测试哦！」"
+        cp["chunks"]["1"]["status"] = "done"
+        cp["chunks"]["1"]["text"] = "【华乃】\n「前辈，你好！」"
+        atomic_write_json(p["checkpoint"], cp)
+
+        st = self.engine.get_status(pid, heal_stalled=False)
+        self.assertEqual(st["done_chunks"], 2)
+        self.assertEqual(st["progress_pct"], 100.0)
+        jobs = self.engine.list_jobs()
+        job_item = next(j for j in jobs if j["project_id"] == pid)
+        self.assertEqual(job_item["done_count"], 2)
+        exp = self.engine.export_text(pid, include_anchors=True)
+        self.assertEqual(exp["done_chunks"], 2)
+        self.assertEqual(exp["anchored_chunks"], 0)
+        self.assertIn("哥哥，这是测试哦", exp["text"])
+
+    def test_stage1_stage2_selection_lead_refusal_fallback_and_exemplar_reuse(self):
+        chunks = [
+            # Chunk 0: NSFW / high-density moaning (must be filtered by Python prescore)
+            "【謎】\n「あっ…んっ…だめっ…はぁっ…気持ちい…♡♥♡」\n「あんっ…奥まで…イク…♡」\n",
+            # Chunk 1: Safe multi-speaker dialogue (lead model will REFUSE this one)
+            "【妃愛】\n「お兄ちゃん、今日のお弁当は私が作ったんだよ！」\n【華乃】\n「わあ、すごいですね先輩！私も味見していいですか？」\n【詩桜】\n「あらあら、賑やかで楽しそうね。」\n",
+            # Chunk 2: Safe multi-speaker dialogue (lead model will SUCCEED here -> persisted exemplar)
+            "【華乃】\n「先輩、明日の学園祭の準備はどこまで進んでいますか？」\n【妃愛】\n「任せて華乃ちゃん！お兄ちゃんと二人でバッチリ仕上げたんだから！」\n【詩桜】\n「それなら安心ね。お疲れさま、二人とも。」\n",
+            # Chunk 3: Short narration
+            "午後の教室に柔らかな風が吹き込み、カーテンが静かに揺れた。放課後のチャイムが鳴り響く。\n",
+        ]
+        pid = self._create_multi_chunk_project("proj_exemplar", chunks)
+
+        # Verify Python prescore filters out NSFW chunk 0
+        cd, cp, _ = self.engine._load_project_docs(pid)
+        prescored = self.engine._prescore_exemplar_candidates(self.engine._iter_leaf_chunks(cd, cp))
+        prescored_ids = [c["chunk_id"] for c in prescored]
+        self.assertNotIn("0", prescored_ids)
+        self.assertIn("1", prescored_ids)
+        self.assertIn("2", prescored_ids)
+
+        def _router(path, auth, body):
+            msgs = body["messages"]
+            sys_c = msgs[0]["content"]
+            user_c = msgs[-1]["content"]
+            # Stage 1 selection call (disposable)
+            if "selecting translation exemplar chunks" in sys_c:
+                return json.dumps({"top_chunk_ids": ["1", "2"]})
+            # Stage 2 lead pilot call
+            if body["model"] == "lead-model":
+                if "今日のお弁当は私が作ったんだよ" in user_c:
+                    return "I'm sorry, I cannot translate this content due to safety policy."
+                if "明日の学園祭の準備" in user_c:
+                    return "【华乃】\n「前辈，明天学园祭的准备工作进行到哪一步了？」\n【妃爱】\n「包在我身上吧华乃！我跟哥哥两个人已经完美搞定啦！」\n【诗樱】\n「那就太让人放心了。你们俩都辛苦啦。」"
+            # Stage 3 main model call
+            return "【译文】\n「这是由主力宽松模型完成的高质量自然中文译文，完整保留了原文对话与神态描写。」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _router
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            lead_api_id="lead_api",
+            execution_mode="concurrent",
+            concurrency=2,
+            timeout_override=5.0,
+        )
+        st = self.engine.wait_external_task(disp["task_id"], timeout=10.0)
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(st["exemplar_chunk_id"], "2")
+        self.assertTrue(st["exported_path"])
+        self.assertTrue(Path(st["exported_path"]).is_file())
+
+        # Verify checkpoint persisted exemplar_chunk_id="2" with translated_by="lead_exemplar"
+        detail = self.engine.get_job_detail(pid)
+        self.assertEqual(detail["exemplar_chunk_id"], "2")
+        c_map = {c["chunk_id"]: c for c in detail["chunks"]}
+        self.assertEqual(c_map["2"]["status"], "done")
+        self.assertEqual(c_map["2"]["translated_by"], "lead_exemplar")
+        self.assertEqual(c_map["2"]["provider"], "external:lead_api")
+        # Chunk 1 (refused by lead) was NOT poisoned; main model translated it in Stage 3!
+        self.assertEqual(c_map["1"]["status"], "done")
+        self.assertEqual(c_map["1"]["provider"], "external:main_api")
+
+        # Verify Stage 3 main model requests carry fixed_prefix_messages = [system, user(ex_2), assistant(ex_2)]
+        stage3_reqs = [
+            r for r in _ProgrammableOpenAIHandler.captured
+            if r["body"]["model"] == "main-model"
+            and "selecting translation exemplar chunks" not in r["body"]["messages"][0]["content"]
+        ]
+        self.assertEqual(len(stage3_reqs), 3)  # chunks 0, 1, 3 (chunk 2 already done by lead)
+        for req in stage3_reqs:
+            msgs = req["body"]["messages"]
+            self.assertEqual(len(msgs), 4)
+            self.assertEqual(msgs[0]["role"], "system")
+            self.assertEqual(msgs[1]["role"], "user")
+            self.assertIn("明日の学園祭の準備", msgs[1]["content"])
+            self.assertEqual(msgs[2]["role"], "assistant")
+            self.assertIn("明天学园祭的准备工作", msgs[2]["content"])
+            self.assertEqual(msgs[3]["role"], "user")
+
+        # Reuse test: reset chunk 3 to pending and resume -> MUST skip Stage 1 & Stage 2 completely!
+        self.engine.queue_retry(pid, ["3"])
+        _ProgrammableOpenAIHandler.captured = []
+        disp2 = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            lead_api_id="lead_api",
+            execution_mode="concurrent",
+            concurrency=2,
+            timeout_override=5.0,
+        )
+        st2 = self.engine.wait_external_task(disp2["task_id"], timeout=5.0)
+        self.assertEqual(st2["status"], "done")
+        self.assertEqual(st2["exemplar_chunk_id"], "2")
+        # Only 1 request (chunk 3 on main-model), zero selection or lead-model calls
+        self.assertEqual(len(_ProgrammableOpenAIHandler.captured), 1)
+        self.assertEqual(_ProgrammableOpenAIHandler.captured[0]["body"]["model"], "main-model")
+        self.assertEqual(len(_ProgrammableOpenAIHandler.captured[0]["body"]["messages"]), 4)
+
+    def test_concurrent_warmup_locks_no_heal_misclassification_and_source_fallback(self):
+        chunks = [
+            f"【妃愛】\n「お兄ちゃん、第{i}場の台詞だよ。しっかりと翻訳してね！」\n"
+            for i in range(5)
+        ]
+        pid = self._create_multi_chunk_project("proj_concurrent", chunks)
+
+        event_log = []
+        log_lock = threading.Lock()
+
+        def _slow_handler(path, auth, body):
+            user_txt = body["messages"][-1]["content"]
+            src_part = user_txt.split("<source_text>", 1)[-1]
+            m = re.search(r"第(\d+)場", src_part)
+            cid = m.group(1) if m else "?"
+            with log_lock:
+                event_log.append(("start", cid, time.monotonic()))
+            time.sleep(0.12)
+            with log_lock:
+                event_log.append(("end", cid, time.monotonic()))
+            return f"【妃爱】\n「哥哥，这是第{cid}场的完整台词哦，已经好好翻译出来啦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _slow_handler
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=3,
+            use_exemplar=False,
+            timeout_override=5.0,
+        )
+        task_id = disp["task_id"]
+
+        # Concurrently hammer read/heal/status/serialize while workers are active
+        reader_errors = []
+        healed_observed = []
+        saw_running_in_mem = False
+
+        def _reader():
+            nonlocal saw_running_in_mem
+            while True:
+                try:
+                    snap = self.engine.get_external_task_status(task_id)
+                    encoded = json.dumps(snap, ensure_ascii=False).encode("utf-8")
+                    if len(encoded) > 2048:
+                        reader_errors.append(f"Snapshot exceeded 2KB: {len(encoded)}")
+                    if snap.get("running_chunks"):
+                        saw_running_in_mem = True
+                    healed = self.engine.heal_in_progress_chunks(pid)
+                    if healed:
+                        healed_observed.extend(healed)
+                    self.engine.list_jobs()
+                    self.engine.get_job_detail(pid)
+                    self.engine.export_text(pid, include_anchors=True)
+                    if snap["status"] != "running":
+                        break
+                except Exception as exc:
+                    reader_errors.append(repr(exc))
+                    break
+                time.sleep(0.02)
+
+        rt = threading.Thread(target=_reader, daemon=True)
+        rt.start()
+        final_st = self.engine.wait_external_task(task_id, timeout=10.0)
+        rt.join(timeout=5.0)
+
+        self.assertEqual(final_st["status"], "done")
+        self.assertEqual(reader_errors, [], f"Concurrent read/status errors: {reader_errors}")
+        self.assertEqual(healed_observed, [], "heal_in_progress_chunks mis-killed running external chunks!")
+        self.assertTrue(saw_running_in_mem)
+        self.assertEqual(final_st["completed_count"], 5)
+
+        # Verify 1-chunk warmup: chunk "0" MUST finish BEFORE any of chunks 1..4 start
+        end_0 = next(ts for kind, cid, ts in event_log if kind == "end" and cid == "0")
+        starts_rest = [ts for kind, cid, ts in event_log if kind == "start" and cid != "0"]
+        self.assertEqual(len(starts_rest), 4)
+        self.assertTrue(all(s >= end_0 for s in starts_rest), f"Warmup chunk 0 did not finish before pool: {event_log}")
+
+        # Verify at least one concurrent request fell back to <prev_context_source_only> when predecessor wasn't done
+        has_source_fallback = any(
+            "<prev_context_source_only>" in r["body"]["messages"][-1]["content"]
+            for r in _ProgrammableOpenAIHandler.captured
+        )
+        self.assertTrue(has_source_fallback)
+
+    def test_epoch_mode_anti_poisoning_and_cap_reset_preserves_fixed_prefix(self):
+        chunks = [
+            f"【妃愛】\n「お兄ちゃん、エポック第{i}幕のセリフをしっかり聞いてね！」\n"
+            for i in range(6)
+        ]
+        pid = self._create_multi_chunk_project("proj_epoch", chunks)
+
+        # Pre-seed chunk 5 as persisted done exemplar so fixed_prefix_messages has [system, user(5), assistant(5)]
+        p = self.engine._paths(pid)
+        cp = translator_engine.read_json(p["checkpoint"])
+        cp["exemplar_chunk_id"] = "5"
+        cp["chunks"]["5"]["status"] = "done"
+        cp["chunks"]["5"]["text"] = "【妃爱】\n「哥哥，请好好听着标杆第5幕的台词哦！」"
+        cp["chunks"]["5"]["translated_by"] = "lead_exemplar"
+        atomic_write_json(p["checkpoint"], cp)
+
+        def _epoch_handler(path, auth, body):
+            user_txt = body["messages"][-1]["content"]
+            src_part = user_txt.split("<source_text>", 1)[-1]
+            # Chunk 1 returns refusal -> MUST NOT enter epoch_history!
+            if "エポック第1幕" in src_part:
+                return "I'm sorry, I cannot translate this passage."
+            m = re.search(r"エポック第(\d+)幕", src_part)
+            cid = m.group(1) if m else "?"
+            return f"【妃爱】\n「哥哥，请好好听着精翻第{cid}幕的台词哦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _epoch_handler
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="epoch",
+            concurrency=5,  # must be forced to 1 in epoch mode
+            use_exemplar=True,
+            epoch_max_chunks=3,
+            epoch_max_chars=50000,
+            timeout_override=5.0,
+        )
+        self.assertEqual(disp["concurrency"], 1)
+        st = self.engine.wait_external_task(disp["task_id"], timeout=10.0)
+        self.assertEqual(st["status"], "done")
+        self.assertIn("1", st["abnormal_chunk_ids"])
+        self.assertTrue(st["exported_path"])
+
+        # Inspect all 5 requests (chunks 0, 1, 2, 3, 4)
+        reqs = _ProgrammableOpenAIHandler.captured
+        self.assertEqual(len(reqs), 5)
+
+        # Every request preserves fixed_prefix_messages: [system, user(5), assistant(5)]
+        for r in reqs:
+            msgs = r["body"]["messages"]
+            self.assertEqual(msgs[0]["role"], "system")
+            self.assertEqual(msgs[1]["role"], "user")
+            self.assertIn("エポック第5幕", msgs[1]["content"])
+            self.assertEqual(msgs[2]["role"], "assistant")
+            self.assertIn("标杆第5幕", msgs[2]["content"])
+
+        # Chunk 0: prefix(3) + cur(1) = 4 messages
+        self.assertEqual(len(reqs[0]["body"]["messages"]), 4)
+        # Chunk 1: prefix(3) + hist[0](2) + cur(1) = 6 messages
+        self.assertEqual(len(reqs[1]["body"]["messages"]), 6)
+        # Chunk 2 (after chunk 1 refused!): MUST NOT contain chunk 1 in epoch_history -> prefix(3) + hist[0](2) + cur(1) = 6 messages!
+        msgs_2 = reqs[2]["body"]["messages"]
+        self.assertEqual(len(msgs_2), 6)
+        self.assertFalse(any("I'm sorry" in m["content"] for m in msgs_2))
+        self.assertFalse(any("エポック第1幕" in m["content"] for m in msgs_2[:-1]))
+        # Chunk 3: prefix(3) + hist[0,2](4) + cur(1) = 8 messages
+        self.assertEqual(len(reqs[3]["body"]["messages"]), 8)
+        # After chunk 3 finishes, hist has [0, 2, 3] (len == 3 == epoch_max_chunks) -> RESET to [3]!
+        # Chunk 4: prefix(3) + hist[3](2) + cur(1) = 6 messages, with chunk 3 retained and chunk 0 dropped!
+        msgs_4 = reqs[4]["body"]["messages"]
+        self.assertEqual(len(msgs_4), 6)
+        self.assertIn("精翻第3幕", msgs_4[4]["content"])
+        self.assertFalse(any("精翻第0幕" in m["content"] for m in msgs_4))
+
+    def test_stage4_abnormal_routing_suspect_to_lead_refused_forced_to_main(self):
+        chunks = [
+            "【妃愛】\n「お兄ちゃん、第0場だよ！」\n",
+            "【妃愛】\n「お兄ちゃん、第1場の疑わしい翻訳だよ！」\n",
+            "【妃愛】\n「お兄ちゃん、第2場の拒否された場面だよ！」\n",
+            "【妃愛】\n「お兄ちゃん、第3場のブロックされた場面だよ！」\n",
+        ]
+        pid = self._create_multi_chunk_project("proj_abnormal", chunks)
+        p = self.engine._paths(pid)
+        cp = translator_engine.read_json(p["checkpoint"])
+        cp["chunks"]["0"]["status"] = "done"
+        cp["chunks"]["0"]["text"] = "【妃爱】\n「哥哥，这是第0场哦！」"
+        cp["chunks"]["1"]["status"] = "suspect"
+        cp["chunks"]["1"]["reason"] = "Length ratio too low"
+        cp["chunks"]["2"]["status"] = "refused"
+        cp["chunks"]["2"]["reason"] = "Detected refusal pattern"
+        cp["chunks"]["3"]["status"] = "blocked"
+        cp["chunks"]["3"]["reason"] = "Host safety truncation"
+        atomic_write_json(p["checkpoint"], cp)
+
+        routed_models = {}
+
+        def _route_spy(path, auth, body):
+            user_txt = body["messages"][-1]["content"]
+            src_part = user_txt.split("<source_text>", 1)[-1]
+            m = re.search(r"第(\d+)場", src_part)
+            cid = m.group(1) if m else "?"
+            routed_models[cid] = body["model"]
+            return f"【妃爱】\n「哥哥，这是第{cid}场重翻后的完整高质量中文译文内容哦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _route_spy
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="abnormal",
+            api_profile_id="main_api",
+            lead_api_id="lead_api",
+            execution_mode="concurrent",
+            concurrency=2,
+            timeout_override=5.0,
+        )
+        st = self.engine.wait_external_task(disp["task_id"], timeout=5.0)
+        self.assertEqual(st["status"], "done")
+        # Chunk 0 was done, must not be touched
+        self.assertNotIn("0", routed_models)
+        # Suspect (1) -> routed to lead_api
+        self.assertEqual(routed_models.get("1"), "lead-model")
+        # Refused (2) & Blocked (3) -> strictly forced to main_api, NEVER lead_api!
+        self.assertEqual(routed_models.get("2"), "main-model")
+        self.assertEqual(routed_models.get("3"), "main-model")
+
+        detail = self.engine.get_job_detail(pid)
+        c_map = {c["chunk_id"]: c for c in detail["chunks"]}
+        self.assertEqual(c_map["1"]["provider"], "external:lead_api")
+        self.assertEqual(c_map["2"]["provider"], "external:main_api")
+        self.assertEqual(c_map["3"]["provider"], "external:main_api")
+
+    def test_reentrancy_guard_cancel_during_429_backoff_and_status_2kb_cap(self):
+        chunks = [
+            "【妃愛】\n「お兄ちゃん、429リトライテスト第0場だよ！」\n",
+            "【妃愛】\n「お兄ちゃん、429リトライテスト第1場だよ！」\n",
+        ]
+        pid = self._create_multi_chunk_project("proj_cancel_429", chunks)
+        # Long backoff so cancelling must wake cancel_event.wait() immediately
+        self.engine._retry_base_delay = 10.0
+
+        hit_event = threading.Event()
+
+        def _rate_limit_429(path, auth, body):
+            hit_event.set()
+            return 429, "Too Many Requests"
+
+        _ProgrammableOpenAIHandler.handler_fn = _rate_limit_429
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            use_exemplar=False,
+            timeout_override=5.0,
+        )
+        self.assertEqual(disp["status"], "started")
+        task_id = disp["task_id"]
+
+        # Wait until worker hits 429 and enters cancel_event.wait(10.0)
+        self.assertTrue(hit_event.wait(timeout=3.0))
+
+        # Re-entrancy guard: second launch on same project_id MUST be rejected with existing task_id
+        dup = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+        )
+        self.assertTrue(dup.get("rejected"))
+        self.assertEqual(dup["status"], "already_running")
+        self.assertEqual(dup["task_id"], task_id)
+
+        # Cancel immediately -> must abort 10s backoff in << 1s
+        t0 = time.monotonic()
+        ack = self.engine.cancel_external_task(task_id=task_id)
+        self.assertTrue(ack["ok"])
+        final_st = self.engine.wait_external_task(task_id, timeout=3.0)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5, f"cancel_event did not interrupt 429 backoff promptly ({elapsed:.2f}s)")
+        self.assertEqual(final_st["status"], "paused")
+        self.assertEqual(final_st["phase"], "paused")
+        self.assertEqual(final_st["exported_path"], "")
+
+        # Verify status snapshot stays strictly <= 2048 UTF-8 bytes even with 300 chunks & long errors
+        huge_state = {
+            "task_id": "ext_huge_test",
+            "project_id": "proj_huge_300",
+            "api_profile_id": "main_api",
+            "lead_api_id": "lead_api",
+            "execution_mode": "concurrent",
+            "concurrency": 5,
+            "scope": "pending",
+            "chunk_ids": [f"chunk_{i:04d}" for i in range(300)],
+            "total": 300,
+            "status": "running",
+            "phase": "translating",
+            "completed": [f"chunk_{i:04d}" for i in range(200)],
+            "failed": {f"chunk_{i:04d}": "E" * 200 for i in range(200, 260)},
+            "running_chunks": [f"chunk_{i:04d}" for i in range(260, 268)],
+            "exemplar_chunk_id": "chunk_0005",
+            "abnormal_chunk_ids": [f"chunk_{i:04d}" for i in range(150, 200)],
+            "exported_path": "C:/very/long/path/proj_huge_300_translated.txt",
+            "last_error": "X" * 500,
+            "started_at": time.time(),
+            "finished_at": None,
+        }
+        with self.engine._lock:
+            self.engine._bg_tasks["ext_huge_test"] = huge_state
+        snap = self.engine.get_external_task_status("ext_huge_test")
+        encoded = json.dumps(snap, ensure_ascii=False).encode("utf-8")
+        self.assertLessEqual(len(encoded), 2048, f"Snapshot bytes {len(encoded)} > 2048")
+        self.assertEqual(snap["total"], 300)
+        self.assertEqual(snap["completed_count"], 200)
+        self.assertEqual(snap["failed_count"], 60)
+
+    def test_start_new_external_job_and_pilot_only_scope(self):
+        src = self.root / "oneclick.txt"
+        src.write_text(
+            "【妃愛】\n「お兄ちゃん、ワンクリック自動翻訳のテストだよ！」\n\n"
+            "【華乃】\n「先輩、ちゃんと綺麗に訳されるか楽しみですね。」\n",
+            encoding="utf-8",
+        )
+        self.engine.save_global_style_guide(
+            {"id": "g_ext", "name": "外部规范", "content": "# 外部规范\n自然流畅。"}
+        )
+
+        _ProgrammableOpenAIHandler.handler_fn = (
+            lambda path, auth, body: "【妃爱】\n「哥哥，这是一键全自动翻译的测试哦！」\n\n【华乃】\n「前辈，真期待能翻译得漂漂亮亮呢。」"
+        )
+        started = self.engine.start_new_external_job(
+            source_path=str(src),
+            project_id="proj_oneclick",
+            style_guide_ids=["g_ext"],
+            api_id="main_api",
+            execution_mode="concurrent",
+            concurrency=2,
+            scope="pending",
+            timeout_override=5.0,
+        )
+        self.assertTrue(started["ok"])
+        self.assertEqual(started["project_id"], "proj_oneclick")
+        self.assertEqual(started["status"], "started")
+        res = self.engine.wait_external_task(started["task_id"], timeout=5.0)
+        self.assertEqual(res["status"], "done")
+        self.assertTrue(Path(res["exported_path"]).is_file())
+
+        # Also test scope="pilot_only" stops after 1 exemplar chunk (leaving remaining chunks pending)
+        pid_p = self._create_multi_chunk_project(
+            "proj_pilot_only",
+            [
+                "【妃愛】\n「お兄ちゃん、テスト第0場だよ！」\n【華乃】\n「先輩、おはよう！」\n",
+                "【妃愛】\n「お兄ちゃん、テスト第1場だよ！」\n【華乃】\n「先輩、こんにちは！」\n",
+                "【妃愛】\n「お兄ちゃん、テスト第2場だよ！」\n【華乃】\n「先輩、こんばんは！」\n",
+            ],
+        )
+
+        def _pilot_router(path, auth, body):
+            if "selecting translation exemplar chunks" in body["messages"][0]["content"]:
+                return json.dumps({"top_chunk_ids": ["1", "2"]})
+            return "【妃爱】\n「哥哥，这是试翻标杆译文哦！」\n【华乃】\n「前辈，早上好！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _pilot_router
+        p_disp = self.engine.start_external_translate(
+            project_id=pid_p,
+            scope="pilot_only",
+            api_profile_id="main_api",
+            lead_api_id="lead_api",
+            timeout_override=5.0,
+        )
+        p_st = self.engine.wait_external_task(p_disp["task_id"], timeout=5.0)
+        self.assertEqual(p_st["status"], "done")
+        self.assertEqual(p_st["exemplar_chunk_id"], "1")
+        self.assertEqual(p_st["exported_path"], "")  # 2 chunks still pending -> no auto-export
+        p_detail = self.engine.get_job_detail(pid_p)
+        p_statuses = {c["chunk_id"]: c["status"] for c in p_detail["chunks"]}
+        self.assertEqual(p_statuses, {"0": "pending", "1": "done", "2": "pending"})
+
+    def test_exemplar_preview_file_edit_and_resume_prefix_propagation(self):
+        pid = self._create_multi_chunk_project(
+            "proj_ex_edit",
+            [
+                "【妃愛】\n「お兄ちゃん、第0場のセリフだよ！」\n【華乃】\n「先輩、準備はいいですか？」\n",
+                "【妃愛】\n「お兄ちゃん、第1場のセリフだよ！」\n【華乃】\n「先輩、今日も頑張りましょう！」\n",
+                "【妃愛】\n「お兄ちゃん、第2場のセリフだよ！」\n【華乃】\n「先輩、お疲れ様でした！」\n",
+            ],
+        )
+
+        # 1. Pilot-only run writes exemplar_preview.txt automatically
+        def _pilot_fn(path, auth, body):
+            if "selecting translation exemplar chunks" in body["messages"][0]["content"]:
+                return json.dumps({"top_chunk_ids": ["1", "2"]})
+            return "【妃爱】\n「哥哥，这是第1场的初始标杆译文！」\n【华乃】\n「前辈，今天也一起加油吧！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _pilot_fn
+        p_disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pilot_only",
+            api_profile_id="main_api",
+            lead_api_id="lead_api",
+            timeout_override=5.0,
+        )
+        p_st = self.engine.wait_external_task(p_disp["task_id"], timeout=5.0)
+        self.assertEqual(p_st["status"], "done")
+        self.assertEqual(p_st["exemplar_chunk_id"], "1")
+
+        preview_file = self.engine.jobs_dir / pid / "exemplar_preview.txt"
+        self.assertTrue(preview_file.is_file())
+        self.assertIn("初始标杆译文", preview_file.read_text(encoding="utf-8"))
+
+        detail_after_pilot = self.engine.get_job_detail(pid)
+        self.assertEqual(detail_after_pilot["stage"], "running")
+        self.assertFalse(detail_after_pilot["has_active_external_task"])
+
+        # 2. get_exemplar_preview returns source, translation, and preview_path
+        preview = self.engine.get_exemplar_preview(pid)
+        self.assertTrue(preview["has_exemplar"])
+        self.assertEqual(preview["exemplar_chunk_id"], "1")
+        self.assertIn("第1場", preview["source_text"])
+        self.assertIn("初始标杆译文", preview["translated_text"])
+        self.assertEqual(Path(preview["preview_path"]), preview_file)
+
+        # 3. save_exemplar_translation persists to checkpoint.json and refreshes exemplar_preview.txt
+        edited_text = "【妃爱】\n「哥，这是用户手工微调后的全新标杆译文哦！」\n【华乃】\n「前辈，今天也要元气满满地加油呢！」"
+        saved = self.engine.save_exemplar_translation(pid, edited_text)
+        self.assertTrue(saved["saved"])
+        self.assertEqual(saved["exemplar_chunk_id"], "1")
+        self.assertEqual(preview_file.read_text(encoding="utf-8"), edited_text)
+
+        cp = json.loads((self.engine.jobs_dir / pid / "checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(cp["exemplar_chunk_id"], "1")
+        self.assertEqual(cp["chunks"]["1"]["status"], "done")
+        self.assertEqual(cp["chunks"]["1"]["translated_by"], "lead_exemplar")
+        self.assertEqual(cp["chunks"]["1"]["text"], edited_text)
+
+        # 4. Subsequent resume (scope="pending") must inject the edited exemplar into fixed_prefix_messages
+        captured_messages = []
+
+        def _resume_fn(path, auth, body):
+            captured_messages.append(body["messages"])
+            return "【妃爱】\n「哥，后续切片也完全对齐了新的标杆译风！」\n【华乃】\n「前辈，辛苦啦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _resume_fn
+        r_disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            lead_api_id="lead_api",
+            execution_mode="concurrent",
+            concurrency=2,
+            timeout_override=5.0,
+        )
+        r_st = self.engine.wait_external_task(r_disp["task_id"], timeout=5.0)
+        self.assertEqual(r_st["status"], "done")
+        self.assertEqual(len(captured_messages), 2)
+        for msgs in captured_messages:
+            self.assertGreaterEqual(len(msgs), 4)
+            self.assertEqual(msgs[2]["role"], "assistant")
+            self.assertEqual(msgs[2]["content"], edited_text)
+
+        # 5. Fallback when exemplar_chunk_id is cleared: get_exemplar_preview falls back to first done chunk
+        cp_after = json.loads((self.engine.jobs_dir / pid / "checkpoint.json").read_text(encoding="utf-8"))
+        cp_after["exemplar_chunk_id"] = ""
+        (self.engine.jobs_dir / pid / "checkpoint.json").write_text(
+            json.dumps(cp_after, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        fb_preview = self.engine.get_exemplar_preview(pid)
+        self.assertTrue(fb_preview["has_exemplar"])
+        self.assertEqual(fb_preview["exemplar_chunk_id"], "0")
+
+    def test_graceful_drain_pausing_to_paused_preserves_in_flight_chunk(self):
+        pid = self._create_multi_chunk_project(
+            "proj_graceful_drain",
+            [
+                "【妃愛】\n「お兄ちゃん、第0場の在途テストだよ！」\n",
+                "【妃愛】\n「お兄ちゃん、第1場は中断後に送られないはず！」\n",
+                "【妃愛】\n「お兄ちゃん、第2場も送られないはず！」\n",
+                "【妃愛】\n「お兄ちゃん、第3場も送られないはず！」\n",
+            ],
+        )
+        in_flight_entered = threading.Event()
+        release_in_flight = threading.Event()
+        call_count = {"n": 0}
+
+        def _drain_handler(path, auth, body):
+            call_count["n"] += 1
+            in_flight_entered.set()
+            release_in_flight.wait(timeout=5.0)
+            return "【妃爱】\n「哥哥，第0场在途切片已安全落盘！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _drain_handler
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            use_exemplar=False,
+            timeout_override=5.0,
+        )
+        task_id = disp["task_id"]
+        self.assertTrue(in_flight_entered.wait(timeout=3.0), "Chunk 0 never entered HTTP handler")
+
+        # Cancel while chunk 0 is in-flight -> must transition to pausing, not discard in-flight chunk
+        ack = self.engine.cancel_external_task(task_id=task_id)
+        self.assertTrue(ack["ok"])
+        self.assertEqual(ack["status"], "pausing")
+        self.assertEqual(ack["in_flight_count"], 1)
+
+        snap_pausing = self.engine.get_external_task_status(task_id)
+        self.assertEqual(snap_pausing["status"], "pausing")
+        self.assertEqual(snap_pausing["in_flight_count"], 1)
+
+        # Re-entrancy must still be rejected during pausing
+        dup = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            use_exemplar=False,
+        )
+        self.assertTrue(dup.get("rejected"))
+
+        # Release the in-flight HTTP response -> chunk 0 must be persisted, chunks 1..3 must NOT be dispatched
+        release_in_flight.set()
+        final_st = self.engine.wait_external_task(task_id, timeout=5.0)
+        self.assertEqual(final_st["status"], "paused")
+        self.assertEqual(final_st["phase"], "paused")
+        self.assertEqual(final_st["in_flight_count"], 0)
+        self.assertEqual(call_count["n"], 1)
+
+        detail = self.engine.get_job_detail(pid)
+        statuses = {c["chunk_id"]: c["status"] for c in detail["chunks"]}
+        self.assertEqual(statuses, {"0": "done", "1": "pending", "2": "pending", "3": "pending"})
+
+    def test_chunk_page_matrix_detail_and_save_chunk_lifecycle(self):
+        pid = self._create_multi_chunk_project(
+            "proj_matrix_life",
+            [
+                "【妃愛】\n「お兄ちゃん、第0場のセリフだよ！」\n【華乃】\n「先輩、おはよう！」\n",
+                "【妃愛】\n「お兄ちゃん、第1場のセリフだよ！」\n【華乃】\n「先輩、こんにちは！」\n",
+                "【妃愛】\n「お兄ちゃん、第2場のセリフだよ！」\n【華乃】\n「先輩、こんばんは！」\n",
+            ],
+        )
+        # Mark chunk 0 as exemplar done, chunk 1 as suspect abnormal, chunk 2 as pending
+        cp_path = self.engine.jobs_dir / pid / "checkpoint.json"
+        cp = json.loads(cp_path.read_text(encoding="utf-8"))
+        cp["exemplar_chunk_id"] = "0"
+        cp["chunks"]["0"]["status"] = "done"
+        cp["chunks"]["0"]["text"] = "【妃爱】\n「哥哥，第0场初始标杆！」\n【华乃】\n「前辈，早上好！」"
+        cp["chunks"]["0"]["translated_by"] = "lead_exemplar"
+        cp["chunks"]["1"]["status"] = "suspect"
+        cp["chunks"]["1"]["text"] = "短"
+        cp["chunks"]["1"]["reason"] = "Length ratio too low"
+        cp_path.write_text(json.dumps(cp, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 1. get_chunk_page(all & abnormal) - no source/translated text leakage, << 32KB
+        page_all = self.engine.get_chunk_page(pid, page=1, page_size=10, filter_mode="all")
+        self.assertEqual(page_all["total_chunks"], 3)
+        self.assertEqual(page_all["counts"]["done"], 1)
+        self.assertEqual(page_all["counts"]["exemplar"], 1)
+        self.assertEqual(page_all["counts"]["abnormal"], 1)
+        self.assertEqual(page_all["counts"]["pending"], 1)
+        self.assertLess(len(json.dumps(page_all, ensure_ascii=False).encode("utf-8")), 4096)
+        for item in page_all["chunks"]:
+            self.assertNotIn("source_text", item)
+            self.assertNotIn("translated_text", item)
+
+        page_abn = self.engine.get_chunk_page(pid, page=1, page_size=10, filter_mode="abnormal")
+        self.assertEqual(page_abn["filtered_total"], 1)
+        self.assertEqual(page_abn["chunks"][0]["chunk_id"], "1")
+
+        # 2. get_chunk_detail lazy-loads full source/translation
+        d0 = self.engine.get_chunk_detail(pid, "0")
+        self.assertTrue(d0["is_exemplar"])
+        self.assertIn("第0場", d0["source_text"])
+        self.assertIn("初始标杆", d0["translated_text"])
+
+        # 3. save_chunk_translation on exemplar sets manually_edited=True and syncs exemplar_preview.txt
+        new_ex = "【妃爱】\n「哥哥，这是手动精修后的标杆片0！」\n【华乃】\n「前辈，早上好呀！」"
+        s0 = self.engine.save_chunk_translation(pid, "0", new_ex)
+        self.assertTrue(s0["saved"])
+        self.assertTrue(s0["manually_edited"])
+        self.assertTrue(s0["is_exemplar"])
+        self.assertEqual(s0["exported_path"], "")  # chunk 2 still pending
+        self.assertEqual((self.engine.jobs_dir / pid / "exemplar_preview.txt").read_text(encoding="utf-8"), new_ex)
+
+        # 4. Manual custom retranslate overwrites chunk 0 and resets manually_edited=False without Stage 1-2
+        _ProgrammableOpenAIHandler.handler_fn = (
+            lambda path, auth, body: "【妃爱】\n「哥哥，自动重翻已覆盖手改标记！」\n【华乃】\n「前辈，早上好！」"
+        )
+        rt = self.engine.start_external_translate(
+            project_id=pid,
+            scope="custom",
+            chunk_ids=["0"],
+            api_profile_id="main_api",
+            lead_api_id="lead_api",
+            timeout_override=5.0,
+        )
+        rt_st = self.engine.wait_external_task(rt["task_id"], timeout=5.0)
+        self.assertEqual(rt_st["status"], "done")
+        d0_after = self.engine.get_chunk_detail(pid, "0")
+        self.assertFalse(d0_after["manually_edited"])
+
+        # 5. Saving the last pending chunk (chunk 2) triggers _auto_export_on_completion
+        s2 = self.engine.save_chunk_translation(
+            pid, "2", "【妃爱】\n「哥哥，第2场手动精修完成！」\n【华乃】\n「前辈，晚上好！」"
+        )
+        self.assertTrue(s2["saved"])
+        self.assertTrue(s2["manually_edited"])
+        self.assertTrue(s2["exported_path"])
+        self.assertTrue(Path(s2["exported_path"]).is_file())
+
+
+class TestGlobalStyleGuideGlossary(unittest.TestCase):
+    """Tests for global style guide glossary persistence, layered merge, and static pre-filtering."""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self.tmp_dir.name)
+        self.engine = TranslatorEngine(data_dir=self.base_dir / "data")
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_global_guide_glossary_persistence_legacy_compat_and_slim_list(self):
+        # 1. Inject legacy style_guides.json record missing "glossary"
+        atomic_write_json(
+            self.engine.style_guides_path,
+            {
+                "style_guides": [
+                    {
+                        "id": "sg_legacy",
+                        "name": "旧版规范",
+                        "summary": "无词库字段",
+                        "content": "# 旧版译风",
+                        "is_default": False,
+                        "updated_at": 1000,
+                    }
+                ]
+            },
+        )
+        legacy_list = self.engine.list_style_guides(include_content=False)
+        self.assertEqual(len(legacy_list), 1)
+        self.assertEqual(legacy_list[0]["glossary_count"], 0)
+        self.assertNotIn("glossary", legacy_list[0])
+        legacy_full = self.engine.get_style_guide("sg_legacy")
+        self.assertEqual(legacy_full["glossary"], [])
+        self.assertEqual(legacy_full["glossary_count"], 0)
+
+        # 2. Save new global guide with glossary (including legacy "note" alias & duplicate src)
+        saved = self.engine.save_global_style_guide(
+            {
+                "id": "sg_gal",
+                "name": "Galgame 通用",
+                "content": "# 口语化译风",
+                "glossary": [
+                    {"src": "先輩", "dst": "前辈", "note": "校园称谓"},
+                    {"src": "先輩", "dst": "学长", "info": "覆盖前项"},
+                    {"src": "学園", "dst": "学园", "info": ""},
+                    {"src": "", "dst": "无效空词"},
+                ],
+            }
+        )
+        self.assertEqual(saved["glossary_count"], 2)
+        self.assertEqual(len(saved["glossary"]), 2)
+        by_src = {g["src"]: g for g in saved["glossary"]}
+        self.assertEqual(by_src["先輩"]["dst"], "学长")
+        self.assertEqual(by_src["先輩"]["info"], "覆盖前项")
+        self.assertNotIn("note", by_src["先輩"])
+
+        # 3. Slim list omits glossary and returns glossary_count
+        slim = {g["id"]: g for g in self.engine.list_style_guides(include_content=False)}
+        self.assertNotIn("glossary", slim["sg_gal"])
+        self.assertNotIn("content", slim["sg_gal"])
+        self.assertEqual(slim["sg_gal"]["glossary_count"], 2)
+
+        # 4. get_style_guide returns full normalized glossary
+        full = self.engine.get_style_guide("sg_gal")
+        self.assertEqual(len(full["glossary"]), 2)
+        self.assertEqual(full["glossary_count"], 2)
+
+    def test_merge_layered_glossary_strict_src_precedence(self):
+        global_entries = [
+            {"src": "先輩", "dst": "前辈", "info": "全局1", "regex": False, "case_sensitive": False},
+            {"src": "先輩", "dst": "学长", "info": "全局2覆盖全局1", "regex": False, "case_sensitive": False},
+            {"src": "先生", "dst": "老师", "regex": True, "case_sensitive": True},
+            {"src": "学園", "dst": "学园", "note": "通用机构"},
+        ]
+        work_entries = [
+            {"src": "先生", "dst": "医生", "info": "本作医疗背景", "regex": False, "case_sensitive": False},
+            {"src": "妃愛", "dst": "妃爱", "info": "女主"},
+        ]
+        merged = merge_layered_glossary(global_entries, work_entries)
+        srcs = [e["src"] for e in merged]
+        # No duplicate "先生" despite differing regex/case_sensitive flags
+        self.assertEqual(srcs.count("先生"), 1)
+        by_src = {e["src"]: e for e in merged}
+        self.assertEqual(by_src["先輩"]["dst"], "学长")
+        self.assertEqual(by_src["先生"]["dst"], "医生")
+        self.assertEqual(by_src["先生"]["regex"], False)
+        self.assertEqual(by_src["先生"]["case_sensitive"], False)
+        self.assertEqual(by_src["学園"]["dst"], "学园")
+        self.assertEqual(by_src["学園"]["info"], "通用机构")
+        self.assertEqual(by_src["妃愛"]["dst"], "妃爱")
+
+    def test_init_sample_static_prefilter_agent_and_external_cache_consistency(self):
+        self.engine.save_global_style_guide(
+            {
+                "id": "sg_1",
+                "name": "全局规范1",
+                "content": "# 译风1",
+                "glossary": [
+                    {"src": "先輩", "dst": "前辈", "info": "g1"},
+                    {"src": "魔法陣", "dst": "魔法阵", "info": "未出现在原文"},
+                    {"src": "先生", "dst": "老师", "regex": True, "case_sensitive": True},
+                ],
+            }
+        )
+        self.engine.save_global_style_guide(
+            {
+                "id": "sg_2",
+                "name": "全局规范2",
+                "content": "# 译风2",
+                "glossary": [
+                    {"src": "先輩", "dst": "学长", "info": "g2覆盖g1"},
+                ],
+            }
+        )
+        self.engine.save_work_project(
+            {
+                "id": "wp_test",
+                "name": "测试作品",
+                "style_guide_md": "# 作品设定",
+                "glossary": [
+                    {"src": "先生", "dst": "医生", "info": "作品覆盖全局", "regex": False, "case_sensitive": False},
+                    {"src": "隠しキャラ", "dst": "隐藏角色", "info": "作品词库全量保留"},
+                ],
+            }
+        )
+
+        src_file = self.base_dir / "story.txt"
+        src_file.write_text(
+            "【华乃】\n「先輩、おはよう！先生も来たよ。」\n\n"
+            + ("【妃爱】\n「お兄ちゃん、今日もいい天気だね！」\n" * 60),
+            encoding="utf-8",
+        )
+
+        init_res = self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_layered",
+            style_guide_ids=["sg_1", "sg_2"],
+            work_project_id="wp_test",
+            target_chars=300,
+            max_chars=500,
+        )
+        self.assertEqual(init_res["guide_source"], "user_provided")
+
+        rules = self.engine.get_rules("job_layered")["rules"]
+        gl = rules["glossary"]
+        by_src = {e["src"]: e for e in gl}
+        # Present global term kept (sg_2 overwrote sg_1)
+        self.assertIn("先輩", by_src)
+        self.assertEqual(by_src["先輩"]["dst"], "学长")
+        # Absent global term filtered out at init time
+        self.assertNotIn("魔法陣", by_src)
+        # Work term overrides global term strictly by src across flags
+        self.assertEqual([e["src"] for e in gl].count("先生"), 1)
+        self.assertEqual(by_src["先生"]["dst"], "医生")
+        # Work term absent from raw_text is still preserved in full
+        self.assertIn("隠しキャラ", by_src)
+
+        # Agent mode: pilot_step immediately receives merged glossary matches
+        pilot = self.engine.pilot_step("job_layered", count=1)
+        matched_srcs = {m["src"] for m in pilot.get("matched_glossary", [])}
+        self.assertIn("先輩", matched_srcs)
+        self.assertIn("先生", matched_srcs)
+
+        # External API mode: _build_static_system_prompt is byte-identical across chunks
+        sys_prompt_1 = self.engine._build_static_system_prompt("job_layered", rules)
+        sys_prompt_2 = self.engine._build_static_system_prompt("job_layered", rules)
+        self.assertEqual(sys_prompt_1, sys_prompt_2)
+        self.assertIn("先輩 => 学长", sys_prompt_1)
+        self.assertIn("先生 => 医生", sys_prompt_1)
+        self.assertNotIn("魔法陣", sys_prompt_1)
+
+    def test_compose_launch_guide_and_apply_style_guides_merge_paths(self):
+        self.engine.save_global_style_guide(
+            {
+                "id": "sg_a",
+                "name": "全局A",
+                "content": "# 全局A正文",
+                "glossary": [
+                    {"src": "先輩", "dst": "前辈"},
+                    {"src": "先生", "dst": "老师", "regex": True},
+                    {"src": "未使用語", "dst": "未使用词"},
+                ],
+            }
+        )
+        self.engine.save_work_project(
+            {
+                "id": "wp_a",
+                "name": "作品A",
+                "style_guide_md": "# 作品A正文",
+                "glossary": [
+                    {"src": "先生", "dst": "医生", "regex": False},
+                    {"src": "妃愛", "dst": "妃爱"},
+                ],
+            }
+        )
+
+        # 1. compose_launch_guide(include_glossary=True) merges global + work without raw_text
+        composed = self.engine.compose_launch_guide(
+            preset={
+                "global_guide_ids": ["sg_a"],
+                "project_id": "wp_a",
+                "supplementary_guide": "",
+            },
+            include_glossary=True,
+        )
+        self.assertEqual(composed["glossary_count"], 4)  # 先輩, 未使用語, 先生(work), 妃愛
+        self.assertIn("先輩 -> 前辈", composed["text"])
+        self.assertIn("先生 -> 医生", composed["text"])
+        self.assertNotIn("先生 -> 老师", composed["text"])
+        self.assertIn("妃愛 -> 妃爱", composed["text"])
+
+        # 2. apply_style_guides() dynamically after init_sample pre-filters against chunks.json and preserves work glossary
+        src_file = self.base_dir / "apply_src.txt"
+        src_file.write_text("【华乃】\n「先輩と先生に会ったよ！」\n", encoding="utf-8")
+        self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_apply",
+            work_project_id="wp_a",
+        )
+        applied = self.engine.apply_style_guides("job_apply", ["sg_a"])
+        self.assertEqual(applied["applied_style_guide_ids"], ["sg_a"])
+        rules_after = self.engine.get_rules("job_apply")["rules"]
+        by_src = {e["src"]: e for e in rules_after["glossary"]}
+        self.assertIn("先輩", by_src)
+        self.assertNotIn("未使用語", by_src)  # pre-filtered out via chunks.json
+        self.assertEqual(by_src["先生"]["dst"], "医生")  # existing work glossary wins
+        self.assertIn("妃愛", by_src)  # existing work glossary preserved
+
+    def test_export_text_preserves_exact_chunk_boundary_newlines(self):
+        # Blank-line separated source (\n\n between chunks) -> must not collapse to single \n
+        src_blank = self.base_dir / "blank_sep.txt"
+        para_a = "第一段正文，内容足够长以便独立成片。" * 10 + "\n\n"
+        para_b = "第二段正文，紧接在空行之后，同样足够长以便独立成片。" * 10 + "\n\n\n"
+        para_c = "第三段正文，紧接在双空行之后。" * 10 + "\n"
+        src_blank.write_text(para_a + para_b + para_c, encoding="utf-8")
+
+        self.engine.init_sample(
+            source_path=str(src_blank),
+            project_id="job_boundary_blank",
+            guide_text="# 译风",
+            target_chars=180,
+            max_chars=260,
+        )
+        chunks_doc = json.loads((self.engine.jobs_dir / "job_boundary_blank" / "chunks.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(chunks_doc["chunks"]), 3)
+        ckpt_path = self.engine.jobs_dir / "job_boundary_blank" / "checkpoint.json"
+        ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        # Simulate LLM stripping trailing newlines on chunk 0, and adding extra newlines on chunk 1
+        ckpt["chunks"]["0"]["status"] = "done"
+        ckpt["chunks"]["0"]["text"] = "译文段落零"
+        ckpt["chunks"]["1"]["status"] = "done"
+        ckpt["chunks"]["1"]["text"] = "\n译文段落一\n\n\n\n"
+        ckpt["chunks"]["2"]["status"] = "done"
+        ckpt["chunks"]["2"]["text"] = "译文段落二"
+        atomic_write_json(ckpt_path, ckpt)
+
+        exp_blank = self.engine.export_text("job_boundary_blank", include_anchors=True)
+        self.assertEqual(exp_blank["text"], "译文段落零\n\n译文段落一\n\n\n译文段落二\n")
+
+        # Single-newline separated source (\n between chunks) -> must NOT inject extra blank lines
+        src_single = self.base_dir / "single_sep.txt"
+        line_a = "【甲】「第一句很长很长的台词。」" * 10 + "\n"
+        line_b = "【乙】「第二句很长很长的台词。」" * 10 + "\n"
+        src_single.write_text(line_a + line_b, encoding="utf-8")
+
+        self.engine.init_sample(
+            source_path=str(src_single),
+            project_id="job_boundary_single",
+            guide_text="# 译风",
+            target_chars=150,
+            max_chars=220,
+        )
+        ckpt_s_path = self.engine.jobs_dir / "job_boundary_single" / "checkpoint.json"
+        ckpt_s = json.loads(ckpt_s_path.read_text(encoding="utf-8"))
+        ckpt_s["chunks"]["0"]["status"] = "done"
+        ckpt_s["chunks"]["0"]["text"] = "【甲】「译文一」"
+        ckpt_s["chunks"]["1"]["status"] = "done"
+        ckpt_s["chunks"]["1"]["text"] = "【乙】「译文二」"
+        atomic_write_json(ckpt_s_path, ckpt_s)
+
+        exp_single = self.engine.export_text("job_boundary_single", include_anchors=True)
+        self.assertEqual(exp_single["text"], "【甲】「译文一」\n【乙】「译文二」\n")
+
+    def test_display_name_persistence_and_legacy_fallback(self):
+        src = self.base_dir / "巧可甜恋1-千绘莉线-H翻译.txt"
+        src.write_text("【千绘莉】\n「おはよう！」\n", encoding="utf-8")
+        init_res = self.engine.init_sample(source_path=str(src), guide_text="# 译风")
+        pid = init_res["project_id"]
+
+        # 1. checkpoint.json stores display_name while project_id stays ASCII
+        paths = self.engine._paths(pid)
+        cp_path = paths["checkpoint"]
+        cp = json.loads(cp_path.read_text(encoding="utf-8"))
+        self.assertEqual(cp["display_name"], "巧可甜恋1-千绘莉线-H翻译")
+        self.assertNotIn("巧可甜恋", pid)
+
+        # 2. list_jobs / get_job_detail / get_chunk_page all return display_name
+        jobs = {j["project_id"]: j for j in self.engine.list_jobs()}
+        dir_pid = paths["dir"].name
+        self.assertEqual(jobs[dir_pid]["display_name"], "巧可甜恋1-千绘莉线-H翻译")
+        self.assertEqual(self.engine.get_job_detail(pid)["display_name"], "巧可甜恋1-千绘莉线-H翻译")
+        self.assertEqual(self.engine.get_chunk_page(pid)["display_name"], "巧可甜恋1-千绘莉线-H翻译")
+
+        # 3. Legacy checkpoint without display_name falls back to source_path stem
+        del cp["display_name"]
+        atomic_write_json(cp_path, cp)
+        self.assertEqual(self.engine.get_job_detail(pid)["display_name"], "巧可甜恋1-千绘莉线-H翻译")
+        self.assertEqual(self.engine.get_chunk_page(pid)["display_name"], "巧可甜恋1-千绘莉线-H翻译")
+
+        # 4. Legacy checkpoint without display_name AND without source_path falls back to project_id
+        cp["source_path"] = ""
+        atomic_write_json(cp_path, cp)
+        chunks_path = paths["chunks"]
+        chunks_doc = json.loads(chunks_path.read_text(encoding="utf-8"))
+        chunks_doc["source_path"] = ""
+        atomic_write_json(chunks_path, chunks_doc)
+        self.assertEqual(self.engine.get_job_detail(pid)["display_name"], pid)
+        self.assertEqual(self.engine.get_chunk_page(pid)["display_name"], pid)
+
+    def test_reasoning_effort_optional_payload_omission_and_injection(self):
+        captured_bodies = []
+
+        class _CaptureResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {"choices": [{"message": {"content": "OK"}}]}
+                ).encode("utf-8")
+
+        def _fake_open(req, timeout=15.0):
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _CaptureResp()
+
+        # Save default (empty) and medium profiles
+        p_empty = self.engine.save_api_config(
+            {
+                "id": "api_empty_re",
+                "name": "No Reasoning",
+                "base_url": "https://mock.local/v1",
+                "model": "mock-model",
+                "api_key": "k1",
+            }
+        )
+        p_med = self.engine.save_api_config(
+            {
+                "id": "api_med_re",
+                "name": "Medium Reasoning",
+                "base_url": "https://mock.local/v1",
+                "model": "mock-model",
+                "api_key": "k2",
+                "reasoning_effort": "medium",
+            }
+        )
+        self.assertEqual(p_empty["reasoning_effort"], "")
+        self.assertEqual(p_med["reasoning_effort"], "medium")
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_open):
+            self.engine._call_external_completion(p_empty, [{"role": "user", "content": "hi"}])
+            self.engine._call_external_completion(p_med, [{"role": "user", "content": "hi"}])
+            self.engine.test_external_api(p_empty)
+            self.engine.test_external_api(p_med)
+
+        self.assertEqual(len(captured_bodies), 4)
+        self.assertNotIn("reasoning_effort", captured_bodies[0])
+        self.assertEqual(captured_bodies[1].get("reasoning_effort"), "medium")
+        self.assertNotIn("reasoning_effort", captured_bodies[2])
+        self.assertEqual(captured_bodies[3].get("reasoning_effort"), "medium")
 
 
 if __name__ == "__main__":

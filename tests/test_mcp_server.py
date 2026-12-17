@@ -507,6 +507,224 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
             cancel_res = self._call("app_launch", {"action": "pick_file"})["structuredContent"]
         self.assertTrue(cancel_res["canceled"])
 
+    def test_app_projects_parse_glossary_draft_only(self):
+        saved = self._call(
+            "app_projects",
+            {
+                "action": "save",
+                "project": {
+                    "name": "Draft Gloss Test",
+                    "glossary": [{"src": "旧词", "dst": "旧译", "info": "原有"}],
+                },
+            },
+        )["structuredContent"]["project"]
+        proj_id = saved["id"]
+
+        # Simulate clearing draft glossary and importing new entries without persisting
+        parsed = self._call(
+            "app_projects",
+            {
+                "action": "parse_glossary",
+                "raw_content": "新词\t新译\t新备注\n",
+                "format_hint": "auto",
+                "glossary": [],
+            },
+        )["structuredContent"]
+        self.assertEqual(parsed["added"], 1)
+        self.assertEqual(parsed["total"], 1)
+        self.assertEqual([g["src"] for g in parsed["glossary"]], ["新词"])
+
+        # Disk state must remain untouched until explicit save
+        disk_proj = self._call("app_projects", {"action": "get", "project_id": proj_id})["structuredContent"]["project"]
+        self.assertEqual([g["src"] for g in disk_proj["glossary"]], ["旧词"])
+
+    def test_schema_has_no_default_or_additional_properties_and_app_jobs_ext_actions(self):
+        # 1. Recursively verify NO tool schema contains 'default' or 'additionalProperties'
+        tools = self.server.process_message({"jsonrpc": "2.0", "id": 99, "method": "tools/list"})["result"]["tools"]
+
+        def _assert_clean_schema(node, path="root"):
+            if isinstance(node, dict):
+                self.assertNotIn("default", node, f"Forbidden 'default' in schema at {path}")
+                self.assertNotIn("additionalProperties", node, f"Forbidden 'additionalProperties' at {path}")
+                for k, v in node.items():
+                    _assert_clean_schema(v, f"{path}.{k}")
+            elif isinstance(node, list):
+                for idx, item in enumerate(node):
+                    _assert_clean_schema(item, f"{path}[{idx}]")
+
+        for t in tools:
+            _assert_clean_schema(t.get("inputSchema", {}), t["name"])
+
+        # 2. Save API profile and test ext_start_new + ext_task + ext_cancel via app_jobs
+        self._call(
+            "app_apis",
+            {
+                "action": "save",
+                "profile": {
+                    "id": "ep_main",
+                    "name": "EP Main",
+                    "base_url": self.base_url + "/chat/completions",
+                    "model": "mock-main",
+                    "api_key": "KEY_1",
+                    "timeout_sec": 120,
+                    "is_default": True,
+                },
+            },
+        )
+
+        oneclick = self._call(
+            "app_jobs",
+            {
+                "action": "ext_start_new",
+                "source_path": str(self.src_file),
+                "project_id": "mcp_ext_oneclick",
+                "guide_text": "# 规范\n保持台词风格。\n",
+                "api_id": "ep_main",
+                "execution_mode": "epoch",
+                "concurrency": 3,
+                "scope": "pending",
+            },
+        )
+        self.assertFalse(oneclick.get("isError", False))
+        sc = oneclick["structuredContent"]
+        self.assertTrue(sc["ok"])
+        self.assertEqual(sc["project_id"], "mcp_ext_oneclick")
+        self.assertEqual(sc["execution_mode"], "epoch")
+        self.assertEqual(sc["concurrency"], 1)
+
+        task_id = sc["task_id"]
+        self.server.engine.wait_external_task(task_id, timeout=5.0)
+        st = self._call("app_jobs", {"action": "ext_task", "task_id": task_id})["structuredContent"]
+        self.assertEqual(st["status"], "done")
+        self.assertLessEqual(len(json.dumps(st, ensure_ascii=False).encode("utf-8")), 2048)
+
+        # 3. Verify get_exemplar and save_exemplar via app_jobs
+        ex_get_empty = self._call(
+            "app_jobs",
+            {"action": "get_exemplar", "project_id": "mcp_ext_oneclick"},
+        )
+        self.assertFalse(ex_get_empty.get("isError", False))
+        # Mock handler returns short "OK_MOCK_TRANSLATION" -> evaluated as suspect, so no done exemplar yet
+        self.assertFalse(ex_get_empty["structuredContent"]["has_exemplar"])
+
+        new_ex_text = "【妃爱】\n「这是通过 MCP app_jobs 微调保存的新标杆译文。」"
+        ex_save = self._call(
+            "app_jobs",
+            {
+                "action": "save_exemplar",
+                "project_id": "mcp_ext_oneclick",
+                "chunk_id": "0",
+                "translated_text": new_ex_text,
+            },
+        )
+        self.assertFalse(ex_save.get("isError", False))
+        save_sc = ex_save["structuredContent"]
+        self.assertTrue(save_sc["saved"])
+        self.assertEqual(save_sc["exemplar_chunk_id"], "0")
+        self.assertEqual(
+            Path(save_sc["preview_path"]).read_text(encoding="utf-8"),
+            new_ex_text,
+        )
+        ex_get2 = self._call(
+            "app_jobs",
+            {"action": "get_exemplar", "project_id": "mcp_ext_oneclick"},
+        )["structuredContent"]
+        self.assertTrue(ex_get2["has_exemplar"])
+        self.assertEqual(ex_get2["exemplar_chunk_id"], "0")
+        self.assertEqual(ex_get2["translated_text"], new_ex_text)
+
+        # 4. Verify ext_cancel works cleanly via app_jobs
+        _MockAPIHandler.delay_sec = 0.4
+        self.server.engine.queue_retry("mcp_ext_oneclick", ["0"])
+        bg2 = self._call(
+            "app_jobs",
+            {
+                "action": "ext_translate",
+                "project_id": "mcp_ext_oneclick",
+                "scope": "pending",
+                "api_id": "ep_main",
+                "execution_mode": "concurrent",
+                "concurrency": 2,
+            },
+        )["structuredContent"]
+        cancel_res = self._call(
+            "app_jobs",
+            {"action": "ext_cancel", "task_id": bg2["task_id"]},
+        )["structuredContent"]
+        self.assertTrue(cancel_res["ok"])
+        self.assertTrue(cancel_res["cancel_requested"])
+        end_st = self.server.engine.wait_external_task(bg2["task_id"], timeout=5.0)
+        self.assertEqual(end_st["status"], "paused")
+
+        # 5. Verify chunk_page, chunk_detail, and save_chunk via app_jobs
+        cp_res = self._call(
+            "app_jobs",
+            {"action": "chunk_page", "project_id": "mcp_ext_oneclick", "page": 1, "page_size": 50, "filter_mode": "all"},
+        )
+        self.assertFalse(cp_res.get("isError", False))
+        cp_sc = cp_res["structuredContent"]
+        self.assertEqual(cp_sc["total_chunks"], 1)
+        self.assertNotIn("source_text", cp_sc["chunks"][0])
+        self.assertNotIn("translated_text", cp_sc["chunks"][0])
+
+        cd_res = self._call(
+            "app_jobs",
+            {"action": "chunk_detail", "project_id": "mcp_ext_oneclick", "chunk_id": "0"},
+        )
+        self.assertFalse(cd_res.get("isError", False))
+        self.assertIn("お兄ちゃん", cd_res["structuredContent"]["source_text"])
+
+        sc_res = self._call(
+            "app_jobs",
+            {
+                "action": "save_chunk",
+                "project_id": "mcp_ext_oneclick",
+                "chunk_id": "0",
+                "translated_text": "【妃爱】\n「通过 save_chunk 精修完成的译文！」",
+            },
+        )
+        self.assertFalse(sc_res.get("isError", False))
+        self.assertTrue(sc_res["structuredContent"]["saved"])
+        self.assertTrue(sc_res["structuredContent"]["manually_edited"])
+        self.assertTrue(sc_res["structuredContent"]["exported_path"])
+
+    def test_app_guides_glossary_roundtrip_and_slim_list(self):
+        save_res = self._call(
+            "app_guides",
+            {
+                "action": "save",
+                "guide": {
+                    "id": "sg_mcp_gloss",
+                    "name": "MCP 全局词库测试",
+                    "content": "# 译风正文",
+                    "glossary": [
+                        {"src": "先輩", "dst": "学长", "info": "通用称谓"},
+                        {"src": "学園", "dst": "学园", "note": "兼容旧字段"},
+                    ],
+                },
+            },
+        )
+        self.assertFalse(save_res.get("isError", False))
+        sc = save_res["structuredContent"]
+        self.assertEqual(sc["guide"]["glossary_count"], 2)
+        self.assertEqual(len(sc["guide"]["glossary"]), 2)
+
+        # Slim list must omit full glossary and include glossary_count
+        list_res = self._call("app_guides", {"action": "list", "include_content": False})
+        self.assertFalse(list_res.get("isError", False))
+        guides = {g["id"]: g for g in list_res["structuredContent"]["style_guides"]}
+        self.assertIn("sg_mcp_gloss", guides)
+        self.assertEqual(guides["sg_mcp_gloss"]["glossary_count"], 2)
+        self.assertNotIn("glossary", guides["sg_mcp_gloss"])
+
+        # get returns full normalized glossary
+        get_res = self._call("app_guides", {"action": "get", "guide_id": "sg_mcp_gloss"})
+        self.assertFalse(get_res.get("isError", False))
+        g_full = get_res["structuredContent"]["guide"]
+        self.assertEqual(len(g_full["glossary"]), 2)
+        by_src = {e["src"]: e for e in g_full["glossary"]}
+        self.assertEqual(by_src["学園"]["info"], "兼容旧字段")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

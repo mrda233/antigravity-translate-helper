@@ -14,6 +14,7 @@ Pure Python standard library implementation providing:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -42,6 +44,12 @@ DEFAULT_CHUNKS_PER_VOLUME = 15
 DEFAULT_MIN_HALF_SPLIT_CHARS = 600
 MAX_UNCLOSED_QUOTE_LINES = 30
 MAX_PAYLOAD_BYTES = 32 * 1024  # 32 KB hard guard for MCP LLM tool responses
+MAX_EXT_TASK_STATUS_BYTES = 2048  # 2 KB hard guard for ext_task polling snapshots
+MAX_EXTERNAL_STYLE_GUIDE_CHARS = 24000
+DEFAULT_EXTERNAL_TIMEOUT_SEC = 120.0
+MIN_EXTERNAL_TIMEOUT_SEC = 15.0
+MAX_EXTERNAL_TIMEOUT_SEC = 600.0
+EXTERNAL_MAX_RETRIES = 3
 
 DEFAULT_LAUNCH_PRESET: Dict[str, Any] = {
     "global_guide_ids": [],
@@ -215,7 +223,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "base_url": "https://api.x.ai/v1",
             "model": "grok-4.1-fast-non-reasoning",
             "api_key": "",
-            "timeout_sec": 90,
+            "timeout_sec": 120,
             "temperature": 0.3,
             "is_default": True,
         }
@@ -249,6 +257,50 @@ _ANCHOR_BLOCK_RE = re.compile(
     r"\r?\n===\s*\[CHUNK\s+#\1\s*\|\s*END\]\s*===",
     re.S,
 )
+
+# Heuristic patterns for filtering NSFW / high-density moaning chunks during exemplar pre-screening
+_NSFW_MOAN_TOKEN_RE = re.compile(
+    r"(?:あっ|あんっ|んっ|んぁ|はぁっ|ふぁっ|ひぁ|ひゃっ|やっ|だめっ|イク|いくっ|イッ|"
+    r"ちんぽ|ちんちん|おまんこ|まんこ|射精|中出し|中に出|挿れ|濡れ|びちょ|とろとろ|奥まで|"
+    r"気持ちい|腰を振|快感|絶頂|乳首|ペニス|ヴァギナ|フェラ|パイズリ|"
+    r"娇喘|高潮|下体|插入|肉棒|射精|淫水|骚穴|嫩穴)",
+    re.I,
+)
+_SHORT_GASP_LINE_RE = re.compile(
+    r"^\s*[「『“]?\s*(?:[ああんはふひゃやっぅぇぉー…っ、。！？!?\s♡♥]{2,20})\s*[」』”]?\s*$"
+)
+_INLINE_SPEAKER_TAG_RE = re.compile(r"【([^】\n]{1,24})】")
+
+
+def _normalize_chat_url(base_url: str) -> str:
+    """Normalize an OpenAI-compatible base_url to a single /chat/completions endpoint."""
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if cleaned.lower().endswith("/chat/completions"):
+        return cleaned
+    return f"{cleaned}/chat/completions"
+
+
+def _clean_external_output(text: str) -> str:
+    """Strip reasoning <think>...</think> blocks and outer Markdown code fences from external API output."""
+    if not text:
+        return ""
+    cleaned = str(text)
+    cleaned = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", cleaned, flags=re.I | re.S)
+    # Handle providers that omit opening <think> and only emit reasoning followed by </think>
+    m_close = re.search(r"</think\s*>", cleaned, flags=re.I)
+    if m_close:
+        cleaned = cleaned[m_close.end():]
+    cleaned = cleaned.strip()
+    fence_match = re.match(
+        r"^```[a-zA-Z0-9_+-]*[ \t]*\r?\n(.*?)\r?\n?```$",
+        cleaned,
+        flags=re.S,
+    )
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -682,7 +734,7 @@ def _normalize_glossary_entry(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]
     dst = str(entry.get("dst", "")).strip()
     if not src:
         return None
-    info = str(entry.get("info", "") or "").strip()
+    info = str(entry.get("info") or entry.get("note") or "").strip()
     regex = bool(entry.get("regex", False))
     case_sensitive = bool(entry.get("case_sensitive", False))
     return {
@@ -819,6 +871,25 @@ def merge_glossary(
     return merged, added, updated
 
 
+def merge_layered_glossary(
+    global_entries: List[Dict[str, Any]],
+    work_entries: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Merge global and work glossaries with strict src-level work precedence.
+
+    - Global entries are normalized and merged in order (later entries overwrite earlier ones).
+    - Work entries are normalized and merged in order.
+    - Any global entry whose `src` appears in `work_entries` (regardless of
+      `regex` or `case_sensitive` flags) is dropped so conflicting translations
+      never coexist.
+    """
+    norm_global, _, _ = merge_glossary([], list(global_entries or []))
+    norm_work, _, _ = merge_glossary([], list(work_entries or []))
+    work_srcs = {entry["src"] for entry in norm_work}
+    filtered_global = [entry for entry in norm_global if entry["src"] not in work_srcs]
+    return filtered_global + norm_work
+
+
 def match_glossary_for_chunk(text: str, glossary: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Filter glossary to only entries matched in `text`, honoring regex and case_sensitive."""
     if not text or not glossary:
@@ -947,6 +1018,8 @@ class TranslatorEngine:
         self._lock = threading.RLock()
         self._bg_tasks: Dict[str, Dict[str, Any]] = {}
         self._bg_threads: Dict[str, threading.Thread] = {}
+        self._bg_cancel_events: Dict[str, threading.Event] = {}
+        self._retry_base_delay: float = 1.0
 
         if not self.config_path.exists():
             atomic_write_json(self.config_path, DEFAULT_CONFIG)
@@ -972,6 +1045,7 @@ class TranslatorEngine:
             "chunks": d / "chunks.json",
             "checkpoint": d / "checkpoint.json",
             "pilot_preview": d / "pilot_preview.md",
+            "exemplar_preview": d / "exemplar_preview.txt",
         }
 
     def _work_dir(self, work_id: str) -> Path:
@@ -1001,13 +1075,24 @@ class TranslatorEngine:
 
     def get_api_configs(self) -> List[Dict[str, Any]]:
         cfg = self.load_config()
-        return list(cfg.get("external_apis", []))
+        out: List[Dict[str, Any]] = []
+        for item in cfg.get("external_apis", []):
+            if not isinstance(item, dict):
+                continue
+            re_val = str(item.get("reasoning_effort") or "").strip().lower()
+            if re_val not in ("", "none", "low", "medium", "high"):
+                re_val = ""
+            out.append({**item, "reasoning_effort": re_val})
+        return out
 
     def save_api_config(self, profile: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             cfg = self.load_config()
             apis: List[Dict[str, Any]] = list(cfg.get("external_apis", []))
             pid = str(profile.get("id") or "").strip() or f"api_{uuid.uuid4().hex[:8]}"
+            re_val = str(profile.get("reasoning_effort") or "").strip().lower()
+            if re_val not in ("", "none", "low", "medium", "high"):
+                re_val = ""
             normalized = {
                 "id": pid,
                 "name": str(profile.get("name") or pid).strip(),
@@ -1015,8 +1100,9 @@ class TranslatorEngine:
                 "base_url": str(profile.get("base_url") or "").strip().rstrip("/"),
                 "model": str(profile.get("model") or "").strip(),
                 "api_key": str(profile.get("api_key") or ""),
-                "timeout_sec": int(profile.get("timeout_sec", 90)),
+                "timeout_sec": int(profile.get("timeout_sec", int(DEFAULT_EXTERNAL_TIMEOUT_SEC))),
                 "temperature": float(profile.get("temperature", 0.3)),
+                "reasoning_effort": re_val,
                 "is_default": bool(profile.get("is_default", False)),
             }
 
@@ -1077,13 +1163,17 @@ class TranslatorEngine:
             return doc
 
     def list_style_guides(self, include_content: bool = False) -> List[Dict[str, Any]]:
-        """List global style guide presets. Omit content by default for lightweight model listing."""
+        """List global style guide presets. Omit content and glossary by default for lightweight listing."""
         doc = self._load_style_guides_doc()
         result: List[Dict[str, Any]] = []
         for item in doc.get("style_guides", []):
             if not isinstance(item, dict):
                 continue
             content = str(item.get("content") or "")
+            raw_glossary = item.get("glossary")
+            norm_glossary, _, _ = merge_glossary(
+                [], raw_glossary if isinstance(raw_glossary, list) else []
+            )
             entry: Dict[str, Any] = {
                 "id": str(item.get("id") or ""),
                 "name": str(item.get("name") or ""),
@@ -1091,9 +1181,11 @@ class TranslatorEngine:
                 "is_default": bool(item.get("is_default", False)),
                 "updated_at": int(item.get("updated_at") or 0),
                 "chars": len(content),
+                "glossary_count": len(norm_glossary),
             }
             if include_content:
                 entry["content"] = content
+                entry["glossary"] = norm_glossary
             result.append(entry)
         return result
 
@@ -1118,11 +1210,23 @@ class TranslatorEngine:
                 summary = first_line[:80]
             is_default = bool(guide.get("is_default", False))
 
+            existing_item = next((item for item in guides if item.get("id") == gid), None)
+            if "glossary" in guide:
+                raw_glossary = guide.get("glossary")
+                norm_glossary, _, _ = merge_glossary(
+                    [], raw_glossary if isinstance(raw_glossary, list) else []
+                )
+            elif existing_item is not None and isinstance(existing_item.get("glossary"), list):
+                norm_glossary, _, _ = merge_glossary([], existing_item.get("glossary") or [])
+            else:
+                norm_glossary = []
+
             normalized = {
                 "id": gid,
                 "name": name,
                 "summary": summary,
                 "content": content,
+                "glossary": norm_glossary,
                 "is_default": is_default,
                 "updated_at": int(time.time()),
             }
@@ -1142,7 +1246,11 @@ class TranslatorEngine:
 
             doc["style_guides"] = guides
             atomic_write_json(self.style_guides_path, doc)
-            return {**normalized, "chars": len(content)}
+            return {
+                **normalized,
+                "chars": len(content),
+                "glossary_count": len(norm_glossary),
+            }
 
     def delete_global_style_guide(self, guide_id: str) -> Dict[str, Any]:
         """Delete a global style guide preset by ID atomically."""
@@ -1211,12 +1319,34 @@ class TranslatorEngine:
             rules = read_json(p["rules"], default={})
             if isinstance(rules, dict):
                 rules["applied_style_guide_ids"] = ids
+                global_glossary_raw: List[Dict[str, Any]] = []
+                for g in selected:
+                    if isinstance(g.get("glossary"), list):
+                        global_glossary_raw.extend(g["glossary"])
+                if global_glossary_raw:
+                    combined_global, _, _ = merge_glossary([], global_glossary_raw)
+                    chunks_doc = read_json(p["chunks"], default={})
+                    chunk_list = chunks_doc.get("chunks", []) if isinstance(chunks_doc, dict) else []
+                    if chunk_list:
+                        full_text = "\n".join(
+                            str(c.get("source_text") or "")
+                            for c in chunk_list
+                            if isinstance(c, dict)
+                        )
+                        filtered_global = match_glossary_for_chunk(full_text, combined_global)
+                    else:
+                        filtered_global = combined_global
+                    rules["glossary"] = merge_layered_glossary(
+                        filtered_global,
+                        list(rules.get("glossary") or []),
+                    )
                 atomic_write_json(p["rules"], rules)
 
             return {
                 **saved,
                 "applied_style_guide_ids": ids,
                 "applied_names": [g["name"] for g in selected],
+                "glossary_count": len(rules.get("glossary") or []) if isinstance(rules, dict) else 0,
             }
 
     def save_project_guide_as_global(
@@ -1534,9 +1664,14 @@ class TranslatorEngine:
 
         sections: List[str] = []
         global_names: List[str] = []
+        global_glossary_raw: List[Dict[str, Any]] = []
         for gid in p.get("global_guide_ids", []):
             g = all_guides.get(gid)
-            if g and str(g.get("content") or "").strip():
+            if not g:
+                continue
+            if isinstance(g.get("glossary"), list):
+                global_glossary_raw.extend(g["glossary"])
+            if str(g.get("content") or "").strip():
                 global_names.append(g["name"])
                 sections.append(f"<!-- global_guide: {g['name']} ({g['id']}) -->\n\n{g['content'].strip()}")
 
@@ -1559,9 +1694,10 @@ class TranslatorEngine:
         if supp:
             sections.append(f"<!-- supplementary_guide -->\n\n{supp}")
 
-        if include_glossary and project_glossary:
+        merged_glossary = merge_layered_glossary(global_glossary_raw, project_glossary)
+        if include_glossary and merged_glossary:
             gl_lines = ["## 角色表与词库"]
-            for entry in project_glossary:
+            for entry in merged_glossary:
                 info = f"（{entry['info']}）" if entry.get("info") else ""
                 gl_lines.append(f"- {entry['src']} -> {entry['dst']}{info}")
             sections.append("\n".join(gl_lines))
@@ -1573,7 +1709,7 @@ class TranslatorEngine:
             "global_names": global_names,
             "project_name": project_name,
             "has_supplementary": bool(supp),
-            "glossary_count": len(project_glossary),
+            "glossary_count": len(merged_glossary),
         }
 
     def _summarize_launch_preset(self, preset: Dict[str, Any]) -> Dict[str, Any]:
@@ -2073,11 +2209,13 @@ class TranslatorEngine:
             atomic_write_json(p["chunks"], chunks_doc)
 
             # 2. Initialize or preserve checkpoint
+            display_name = src_file.stem or project_id
             checkpoint = read_json(p["checkpoint"])
             if not isinstance(checkpoint, dict) or checkpoint.get("source_sha256") != source_sha256:
                 now = int(time.time())
                 checkpoint = {
                     "project_id": project_id,
+                    "display_name": display_name,
                     "source_path": str(src_file),
                     "source_sha256": source_sha256,
                     "stage": "init",
@@ -2095,6 +2233,9 @@ class TranslatorEngine:
                         for c in chunks
                     },
                 }
+                atomic_write_json(p["checkpoint"], checkpoint)
+            elif not str(checkpoint.get("display_name") or "").strip():
+                checkpoint["display_name"] = display_name
                 atomic_write_json(p["checkpoint"], checkpoint)
 
             # 3. Style guide handling (user_provided vs auto_generated)
@@ -2119,25 +2260,41 @@ class TranslatorEngine:
                     },
                 )
 
-            # Persist applied_style_guide_ids & work_project_id & bind work glossary
+            # Persist applied_style_guide_ids & work_project_id & merge layered glossaries
             rules = read_json(p["rules"], default={})
             rules_changed = False
+            global_glossary_raw: List[Dict[str, Any]] = []
             if resolved_global_ids:
                 rules["applied_style_guide_ids"] = resolved_global_ids
                 rules_changed = True
+                all_guides_map = {g["id"]: g for g in self.list_style_guides(include_content=True)}
+                for gid in resolved_global_ids:
+                    g = all_guides_map.get(gid)
+                    if g and isinstance(g.get("glossary"), list):
+                        global_glossary_raw.extend(g["glossary"])
+
+            filtered_global: List[Dict[str, Any]] = []
+            if global_glossary_raw:
+                combined_global_glossary, _, _ = merge_glossary([], global_glossary_raw)
+                filtered_global = match_glossary_for_chunk(raw_text, combined_global_glossary)
+
             work_glossary_bound = 0
+            wp_gl: List[Dict[str, Any]] = []
             if resolved_work_id:
                 rules["work_project_id"] = resolved_work_id
                 rules_changed = True
                 try:
                     wp_detail = self.get_work_project(resolved_work_id)
-                    wp_gl = wp_detail.get("glossary") or []
-                    if wp_gl:
-                        merged_gl, _, _ = merge_glossary(rules.get("glossary", []), wp_gl)
-                        rules["glossary"] = merged_gl
-                        work_glossary_bound = len(wp_gl)
+                    wp_gl = list(wp_detail.get("glossary") or [])
+                    work_glossary_bound = len(wp_gl)
                 except FileNotFoundError:
                     pass
+
+            if filtered_global or wp_gl:
+                work_layer, _, _ = merge_glossary(list(rules.get("glossary") or []), wp_gl)
+                rules["glossary"] = merge_layered_glossary(filtered_global, work_layer)
+                rules_changed = True
+
             if rules_changed:
                 atomic_write_json(p["rules"], rules)
 
@@ -2888,6 +3045,7 @@ class TranslatorEngine:
                 "status_counts": status_counts,
                 "healed_blocked_ids": healed,
                 "retry_pending_ids": retry_pending_ids,
+                "exemplar_chunk_id": str(checkpoint.get("exemplar_chunk_id") or ""),
                 "volumes": [volumes[k] for k in sorted(volumes.keys())],
                 "abnormal_chunks": abnormal_chunks,
             }
@@ -2917,71 +3075,97 @@ class TranslatorEngine:
             pass
         return total
 
+    @staticmethod
+    def _resolve_display_name(
+        checkpoint: Optional[Dict[str, Any]],
+        project_id: str,
+        chunks_doc: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Resolve human-readable display name from checkpoint/source_path with project_id fallback."""
+        if isinstance(checkpoint, dict):
+            dn = str(checkpoint.get("display_name") or "").strip()
+            if dn:
+                return dn
+            cp_src = str(checkpoint.get("source_path") or "").strip()
+            if cp_src:
+                stem = Path(cp_src).stem.strip()
+                if stem:
+                    return stem
+        if isinstance(chunks_doc, dict):
+            ch_src = str(chunks_doc.get("source_path") or "").strip()
+            if ch_src:
+                stem = Path(ch_src).stem.strip()
+                if stem:
+                    return stem
+        return str(project_id or "")
+
     def list_jobs(self) -> List[Dict[str, Any]]:
         """List all projects stored in PLUGIN_DATA/jobs/, sorted by updated_at desc."""
-        jobs: List[Dict[str, Any]] = []
-        if not self.jobs_dir.exists():
-            return jobs
-        work_name_cache: Dict[str, str] = {}
-        try:
-            for wp in self.list_work_projects():
-                work_name_cache[str(wp.get("id") or "")] = str(wp.get("name") or "")
-        except Exception:
-            pass
-
-        for child in self.jobs_dir.iterdir():
-            if not child.is_dir():
-                continue
-            cp_path = child / "checkpoint.json"
-            if not cp_path.exists():
-                continue
+        with self._lock:
+            jobs: List[Dict[str, Any]] = []
+            if not self.jobs_dir.exists():
+                return jobs
+            work_name_cache: Dict[str, str] = {}
             try:
-                summary = self.get_status(child.name, heal_stalled=False)
-                chunks_doc = read_json(child / "chunks.json", default={}) or {}
-                checkpoint = read_json(cp_path, default={}) or {}
-                rules = read_json(child / "rules.json", default={}) or {}
-
-                src_path = str(chunks_doc.get("source_path") or checkpoint.get("source_path") or "")
-                file_name = Path(src_path).name if src_path else child.name
-                work_pid = str(rules.get("work_project_id") or "")
-                work_project_name = work_name_cache.get(work_pid, work_pid) if work_pid else ""
-
-                status_counts = summary.get("status_counts") or {}
-                done_count = int(status_counts.get("done", 0)) + int(status_counts.get("done_external", 0))
-                abnormal_count = len(summary.get("abnormal_chunks") or [])
-                total_chars = int(chunks_doc.get("total_chars", 0))
-                cache_size_bytes = self._calc_dir_size_bytes(child)
-
-                updated_at = int(cp_path.stat().st_mtime)
-                for entry in (checkpoint.get("chunks") or {}).values():
-                    if isinstance(entry, dict):
-                        ts = int(entry.get("updated_at") or 0)
-                        if ts > updated_at:
-                            updated_at = ts
-
-                has_export = any(
-                    f.is_file() and (f.name.endswith("_translated.txt") or f.name.endswith("_exported.txt"))
-                    for f in child.iterdir()
-                )
-
-                summary.update(
-                    {
-                        "file_name": file_name,
-                        "work_project_name": work_project_name,
-                        "done_count": done_count,
-                        "abnormal_count": abnormal_count,
-                        "total_chars": total_chars,
-                        "cache_size_bytes": cache_size_bytes,
-                        "updated_at": updated_at,
-                        "has_export": has_export,
-                    }
-                )
-                jobs.append(summary)
+                for wp in self.list_work_projects():
+                    work_name_cache[str(wp.get("id") or "")] = str(wp.get("name") or "")
             except Exception:
-                continue
+                pass
 
-        jobs.sort(key=lambda j: (int(j.get("updated_at") or 0), str(j.get("project_id") or "")), reverse=True)
-        return jobs
+            for child in self.jobs_dir.iterdir():
+                if not child.is_dir():
+                    continue
+                cp_path = child / "checkpoint.json"
+                if not cp_path.exists():
+                    continue
+                try:
+                    summary = self.get_status(child.name, heal_stalled=False)
+                    chunks_doc = read_json(child / "chunks.json", default={}) or {}
+                    checkpoint = read_json(cp_path, default={}) or {}
+                    rules = read_json(child / "rules.json", default={}) or {}
+
+                    src_path = str(chunks_doc.get("source_path") or checkpoint.get("source_path") or "")
+                    file_name = Path(src_path).name if src_path else child.name
+                    work_pid = str(rules.get("work_project_id") or "")
+                    work_project_name = work_name_cache.get(work_pid, work_pid) if work_pid else ""
+
+                    status_counts = summary.get("status_counts") or {}
+                    done_count = int(status_counts.get("done", 0)) + int(status_counts.get("done_external", 0))
+                    abnormal_count = len(summary.get("abnormal_chunks") or [])
+                    total_chars = int(chunks_doc.get("total_chars", 0))
+                    cache_size_bytes = self._calc_dir_size_bytes(child)
+
+                    updated_at = int(cp_path.stat().st_mtime)
+                    for entry in (checkpoint.get("chunks") or {}).values():
+                        if isinstance(entry, dict):
+                            ts = int(entry.get("updated_at") or 0)
+                            if ts > updated_at:
+                                updated_at = ts
+
+                    has_export = any(
+                        f.is_file() and (f.name.endswith("_translated.txt") or f.name.endswith("_exported.txt"))
+                        for f in child.iterdir()
+                    )
+
+                    summary.update(
+                        {
+                            "display_name": self._resolve_display_name(checkpoint, child.name, chunks_doc),
+                            "file_name": file_name,
+                            "work_project_name": work_project_name,
+                            "done_count": done_count,
+                            "abnormal_count": abnormal_count,
+                            "total_chars": total_chars,
+                            "cache_size_bytes": cache_size_bytes,
+                            "updated_at": updated_at,
+                            "has_export": has_export,
+                        }
+                    )
+                    jobs.append(summary)
+                except Exception:
+                    continue
+
+            jobs.sort(key=lambda j: (int(j.get("updated_at") or 0), str(j.get("project_id") or "")), reverse=True)
+            return jobs
 
     def open_job_dir(
         self,
@@ -3054,36 +3238,350 @@ class TranslatorEngine:
 
     def get_job_detail(self, project_id: str) -> Dict[str, Any]:
         """Detailed job payload for the MCP App sidebar UI."""
-        status = self.get_status(project_id, heal_stalled=True)
-        chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
-        leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
-        chunk_items = []
-        for lf in leaves:
-            st = lf["state"]
-            chunk_items.append(
-                {
-                    "chunk_id": lf["chunk_id"],
-                    "volume_index": lf["volume_index"],
-                    "status": st.get("status", "pending"),
-                    "provider": st.get("provider", ""),
-                    "len_ratio": st.get("len_ratio", 0.0),
-                    "reason": st.get("reason", ""),
-                    "attempts": st.get("attempts", 0),
-                    "char_count": len(lf["source_text"]),
-                    "source_preview": lf["source_text"][:200],
-                    "text_preview": (st.get("text") or "")[:200],
+        with self._lock:
+            status = self.get_status(project_id, heal_stalled=True)
+            chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
+            leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+            chunk_items = []
+            for lf in leaves:
+                st = lf["state"]
+                chunk_items.append(
+                    {
+                        "chunk_id": lf["chunk_id"],
+                        "volume_index": lf["volume_index"],
+                        "status": st.get("status", "pending"),
+                        "provider": st.get("provider", ""),
+                        "translated_by": st.get("translated_by", ""),
+                        "len_ratio": st.get("len_ratio", 0.0),
+                        "reason": st.get("reason", ""),
+                        "attempts": st.get("attempts", 0),
+                        "char_count": len(lf["source_text"]),
+                        "source_preview": lf["source_text"][:200],
+                        "text_preview": (st.get("text") or "")[:200],
+                    }
+                )
+            active_task = self._get_active_task_summary(project_id)
+            return {
+                **status,
+                "display_name": self._resolve_display_name(checkpoint, project_id, chunks_doc),
+                "active_task": active_task,
+                "has_active_external_task": active_task is not None,
+                "quota_estimate": self.estimate_gemini4_quota(int(chunks_doc.get("total_chars", 0))),
+                "chunks": chunk_items,
+                "rules_summary": {
+                    "guide_source": rules.get("guide_source", "auto_generated"),
+                    "characters_count": len(rules.get("characters", [])),
+                    "glossary_count": len(rules.get("glossary", [])),
+                },
+            }
+
+    def _get_active_task_summary(self, project_id: str) -> Optional[Dict[str, Any]]:
+        """Return active (running/pausing) external task summary for a project. Caller holds self._lock."""
+        for st in self._bg_tasks.values():
+            if st.get("project_id") == project_id and st.get("status") in ("running", "pausing"):
+                rc = list(st.get("running_chunks") or [])
+                return {
+                    "task_id": str(st.get("task_id") or ""),
+                    "status": str(st.get("status") or ""),
+                    "phase": str(st.get("phase") or ""),
+                    "scope": str(st.get("scope") or ""),
+                    "execution_mode": str(st.get("execution_mode") or ""),
+                    "running_chunks": rc,
+                    "in_flight_count": len(rc),
                 }
+        return None
+
+    def get_chunk_page(
+        self,
+        project_id: str,
+        page: int = 1,
+        page_size: int = 100,
+        filter_mode: str = "all",
+    ) -> Dict[str, Any]:
+        """Return paginated lightweight chunk metadata (strictly no source/translated text) for matrix UI."""
+        eff_page_size = max(10, min(100, int(page_size or 100)))
+        eff_filter = str(filter_mode or "all").strip().lower()
+        if eff_filter not in ("all", "abnormal"):
+            raise ValueError(f"Unsupported filter_mode: {filter_mode!r}. Use 'all' or 'abnormal'.")
+
+        with self._lock:
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+            ex_cid = str(checkpoint.get("exemplar_chunk_id") or "").strip()
+            active_task = self._get_active_task_summary(project_id)
+            running_set = set(active_task["running_chunks"]) if active_task else set()
+
+            counts = {
+                "pending": 0,
+                "running": 0,
+                "done": 0,
+                "exemplar": 0,
+                "abnormal": 0,
+            }
+            all_items: List[Dict[str, Any]] = []
+            abnormal_items: List[Dict[str, Any]] = []
+
+            for idx, lf in enumerate(leaves, start=1):
+                cid = lf["chunk_id"]
+                st = lf["state"]
+                raw_status = str(st.get("status") or "pending")
+                is_ex = bool(ex_cid and cid == ex_cid)
+                is_running = cid in running_set or raw_status == "in_progress"
+                eff_status = "running" if is_running else raw_status
+
+                if is_running:
+                    counts["running"] += 1
+                elif raw_status in ("done", "done_external"):
+                    counts["done"] += 1
+                elif raw_status in ("suspect", "refused", "blocked"):
+                    counts["abnormal"] += 1
+                else:
+                    counts["pending"] += 1
+
+                if is_ex:
+                    counts["exemplar"] += 1
+
+                item = {
+                    "chunk_id": cid,
+                    "index": idx,
+                    "status": eff_status,
+                    "translated_by": str(st.get("translated_by") or ""),
+                    "is_exemplar": is_ex,
+                    "manually_edited": bool(st.get("manually_edited", False)),
+                    "len_ratio": float(st.get("len_ratio") or 0.0),
+                    "reason": str(st.get("reason") or "")[:80],
+                }
+                all_items.append(item)
+                if raw_status in ("suspect", "refused", "blocked"):
+                    abnormal_items.append(item)
+
+            target_items = abnormal_items if eff_filter == "abnormal" else all_items
+            filtered_total = len(target_items)
+            max_pages = 50
+            raw_total_pages = max(1, (filtered_total + eff_page_size - 1) // eff_page_size)
+            total_pages = min(max_pages, raw_total_pages)
+            eff_page = max(1, min(total_pages, int(page or 1)))
+            start = (eff_page - 1) * eff_page_size
+            page_items = target_items[start : start + eff_page_size]
+
+            return {
+                "project_id": project_id,
+                "display_name": self._resolve_display_name(checkpoint, project_id, chunks_doc),
+                "filter_mode": eff_filter,
+                "total_chunks": len(leaves),
+                "filtered_total": filtered_total,
+                "page": eff_page,
+                "page_size": eff_page_size,
+                "total_pages": total_pages,
+                "counts": counts,
+                "exemplar_chunk_id": ex_cid,
+                "active_task": active_task,
+                "chunks": page_items,
+            }
+
+    def get_chunk_detail(self, project_id: str, chunk_id: str) -> Dict[str, Any]:
+        """Lazy-load full source and translated text for a single chunk."""
+        cid = str(chunk_id or "").strip()
+        if not cid:
+            raise ValueError("chunk_id is required.")
+
+        with self._lock:
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            cp_chunks = checkpoint.get("chunks", {})
+            if cid not in cp_chunks:
+                raise KeyError(f"Chunk not found: {cid}")
+
+            leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+            idx = 0
+            for i, lf in enumerate(leaves, start=1):
+                if lf["chunk_id"] == cid:
+                    idx = i
+                    break
+
+            entry = cp_chunks[cid]
+            ex_cid = str(checkpoint.get("exemplar_chunk_id") or "").strip()
+            active_task = self._get_active_task_summary(project_id)
+            running_set = set(active_task["running_chunks"]) if active_task else set()
+            raw_status = str(entry.get("status") or "pending")
+            eff_status = "running" if cid in running_set else raw_status
+
+            return {
+                "project_id": project_id,
+                "chunk_id": cid,
+                "index": idx,
+                "source_text": self._get_chunk_source_text(chunks_doc, checkpoint, cid),
+                "translated_text": str(entry.get("text") or ""),
+                "status": eff_status,
+                "raw_status": raw_status,
+                "len_ratio": float(entry.get("len_ratio") or 0.0),
+                "reason": str(entry.get("reason") or ""),
+                "is_exemplar": bool(ex_cid and cid == ex_cid),
+                "manually_edited": bool(entry.get("manually_edited", False)),
+                "translated_by": str(entry.get("translated_by") or ""),
+                "provider": str(entry.get("provider") or ""),
+                "active_task": active_task,
+            }
+
+    def save_chunk_translation(
+        self,
+        project_id: str,
+        chunk_id: str,
+        translated_text: str,
+    ) -> Dict[str, Any]:
+        """Save manually edited translation for any chunk, sync exemplar_preview if exemplar, and auto-export if complete."""
+        cid = str(chunk_id or "").strip()
+        if not cid:
+            raise ValueError("chunk_id is required.")
+        cleaned = str(translated_text or "").strip()
+        if not cleaned:
+            raise ValueError("translated_text cannot be empty.")
+
+        with self._lock:
+            p = self._paths(project_id)
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            cp_chunks = checkpoint.get("chunks", {})
+            if cid not in cp_chunks:
+                raise KeyError(f"Chunk not found: {cid}")
+
+            src_text = self._get_chunk_source_text(chunks_doc, checkpoint, cid)
+            entry = cp_chunks[cid]
+            entry["text"] = cleaned
+            entry["status"] = "done"
+            entry["manually_edited"] = True
+            if not entry.get("translated_by"):
+                entry["translated_by"] = "manual"
+            entry["len_ratio"] = round(len(cleaned) / max(len(src_text), 1), 3)
+            entry["reason"] = "Manual edit"
+            entry["updated_at"] = int(time.time())
+
+            leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+            if leaves and all(
+                lf["state"].get("status") in ("done", "done_external") for lf in leaves
+            ):
+                checkpoint["stage"] = "completed"
+            elif checkpoint.get("stage") in ("init", "rules_ready", "pilot_approved"):
+                checkpoint["stage"] = "running"
+
+            atomic_write_json(p["checkpoint"], checkpoint)
+
+            ex_cid = str(checkpoint.get("exemplar_chunk_id") or "").strip()
+            is_exemplar = bool(ex_cid and cid == ex_cid)
+            if is_exemplar:
+                atomic_write_text(p["exemplar_preview"], cleaned)
+
+            exported_path = ""
+            remaining_untranslated = sum(
+                1
+                for lf in leaves
+                if lf["state"].get("status") in ("pending", "retry_pending", "in_progress", "blocked")
             )
-        return {
-            **status,
-            "quota_estimate": self.estimate_gemini4_quota(int(chunks_doc.get("total_chars", 0))),
-            "chunks": chunk_items,
-            "rules_summary": {
-                "guide_source": rules.get("guide_source", "auto_generated"),
-                "characters_count": len(rules.get("characters", [])),
-                "glossary_count": len(rules.get("glossary", [])),
-            },
-        }
+            if leaves and remaining_untranslated == 0:
+                exp_info = self._auto_export_on_completion(project_id, leaves)
+                exported_path = str(exp_info.get("export_path") or "")
+
+            return {
+                "saved": True,
+                "project_id": project_id,
+                "chunk_id": cid,
+                "status": "done",
+                "manually_edited": True,
+                "is_exemplar": is_exemplar,
+                "len_ratio": entry["len_ratio"],
+                "exported_path": exported_path,
+            }
+
+    def get_exemplar_preview(self, project_id: str) -> Dict[str, Any]:
+        """Return exemplar chunk source/translation and exemplar_preview.txt path (fallback to first done chunk)."""
+        with self._lock:
+            p = self._paths(project_id)
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            cp_chunks = checkpoint.get("chunks", {})
+            ex_cid = str(checkpoint.get("exemplar_chunk_id") or "").strip()
+
+            target_cid = ""
+            if ex_cid and ex_cid in cp_chunks:
+                target_cid = ex_cid
+            else:
+                leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+                for lf in leaves:
+                    if lf["state"].get("status") in ("done", "done_external"):
+                        target_cid = lf["chunk_id"]
+                        break
+
+            preview_path = p["exemplar_preview"]
+            if not target_cid:
+                return {
+                    "project_id": project_id,
+                    "exemplar_chunk_id": "",
+                    "source_text": "",
+                    "translated_text": "",
+                    "preview_path": str(preview_path),
+                    "preview_exists": preview_path.exists(),
+                    "has_exemplar": False,
+                }
+
+            src_text = self._get_chunk_source_text(chunks_doc, checkpoint, target_cid)
+            dst_text = str(cp_chunks[target_cid].get("text") or "")
+            return {
+                "project_id": project_id,
+                "exemplar_chunk_id": target_cid,
+                "source_text": src_text,
+                "translated_text": dst_text,
+                "preview_path": str(preview_path),
+                "preview_exists": preview_path.exists(),
+                "has_exemplar": True,
+            }
+
+    def save_exemplar_translation(
+        self,
+        project_id: str,
+        translated_text: str,
+        chunk_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persist user-edited exemplar translation into checkpoint.json and refresh exemplar_preview.txt."""
+        cleaned = str(translated_text or "").strip()
+        if not cleaned:
+            raise ValueError("translated_text cannot be empty.")
+
+        with self._lock:
+            p = self._paths(project_id)
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            cp_chunks = checkpoint.get("chunks", {})
+
+            target_cid = str(chunk_id or "").strip()
+            if not target_cid:
+                target_cid = str(checkpoint.get("exemplar_chunk_id") or "").strip()
+            if not target_cid or target_cid not in cp_chunks:
+                leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+                for lf in leaves:
+                    if lf["state"].get("status") in ("done", "done_external"):
+                        target_cid = lf["chunk_id"]
+                        break
+
+            if not target_cid or target_cid not in cp_chunks:
+                raise ValueError(f"No exemplar or completed chunk found for project '{project_id}'.")
+
+            src_text = self._get_chunk_source_text(chunks_doc, checkpoint, target_cid)
+            entry = cp_chunks[target_cid]
+            entry["text"] = cleaned
+            entry["status"] = "done"
+            entry["translated_by"] = "lead_exemplar"
+            entry["manually_edited"] = True
+            entry["len_ratio"] = round(len(cleaned) / max(len(src_text), 1), 3)
+            entry["reason"] = "Manual exemplar edit"
+            entry["updated_at"] = int(time.time())
+            checkpoint["exemplar_chunk_id"] = target_cid
+
+            atomic_write_json(p["checkpoint"], checkpoint)
+            atomic_write_text(p["exemplar_preview"], cleaned)
+
+            return {
+                "saved": True,
+                "project_id": project_id,
+                "exemplar_chunk_id": target_cid,
+                "preview_path": str(p["exemplar_preview"]),
+                "char_count": len(cleaned),
+            }
 
     # --- Retry & Half-Split ---
 
@@ -3225,46 +3723,62 @@ class TranslatorEngine:
         include_anchors: bool = True,
     ) -> Dict[str, Any]:
         """Export full or partial translation, wrapping unfinished/refused chunks in anchor markers."""
-        chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
-        leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+        with self._lock:
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
 
-        parts: List[str] = []
-        done_count = 0
-        anchored_count = 0
+            parts: List[Tuple[str, str]] = []
+            done_count = 0
+            anchored_count = 0
 
-        for lf in leaves:
-            cid = lf["chunk_id"]
-            st = lf["state"].get("status", "pending")
-            if st in ("done", "done_external"):
-                parts.append(lf["state"].get("text", ""))
-                done_count += 1
-            else:
-                anchored_count += 1
-                src = lf["source_text"]
-                if include_anchors:
-                    block = (
-                        f"=== [CHUNK #{cid} | STATUS: {st.upper()} | START] ===\n"
-                        f"{src.rstrip()}\n"
-                        f"=== [CHUNK #{cid} | END] ===\n"
-                    )
-                    parts.append(block)
+            for lf in leaves:
+                cid = lf["chunk_id"]
+                st = lf["state"].get("status", "pending")
+                src = str(lf["source_text"] or "").replace("\r\n", "\n").replace("\r", "\n")
+                if st in ("done", "done_external"):
+                    text_part = str(lf["state"].get("text", "") or "").replace("\r\n", "\n").replace("\r", "\n")
+                    parts.append((text_part, src))
+                    done_count += 1
                 else:
-                    parts.append(src)
+                    anchored_count += 1
+                    if include_anchors:
+                        block = (
+                            f"=== [CHUNK #{cid} | STATUS: {st.upper()} | START] ===\n"
+                            f"{src.rstrip()}\n"
+                            f"=== [CHUNK #{cid} | END] ===\n"
+                        )
+                        parts.append((block, src))
+                    else:
+                        parts.append((src, src))
 
-        assembled = "\n".join(p.rstrip("\n") for p in parts) + "\n"
-        out_file: Optional[str] = None
-        if output_path is not None:
-            out_file = str(atomic_write_text(output_path, assembled))
+            if not parts:
+                assembled = "\n"
+            else:
+                out_segments: List[str] = []
+                for idx, (text_part, src_part) in enumerate(parts):
+                    if idx == 0:
+                        out_segments.append(text_part.rstrip("\n"))
+                    else:
+                        prev_src = parts[idx - 1][1]
+                        prev_trailing = len(prev_src) - len(prev_src.rstrip("\n"))
+                        cur_leading = len(src_part) - len(src_part.lstrip("\n"))
+                        sep_nls = max(1, prev_trailing + cur_leading)
+                        out_segments.append("\n" * sep_nls)
+                        out_segments.append(text_part.lstrip("\n").rstrip("\n"))
+                assembled = "".join(out_segments) + "\n"
+            out_file: Optional[str] = None
+            if output_path is not None:
+                out_file = str(atomic_write_text(output_path, assembled))
 
-        return {
-            "project_id": project_id,
-            "total_leaf_chunks": len(leaves),
-            "done_chunks": done_count,
-            "anchored_chunks": anchored_count,
-            "output_path": out_file,
-            "text": assembled if output_path is None else None,
-            "char_count": len(assembled),
-        }
+            return {
+                "project_id": project_id,
+                "total_leaf_chunks": len(leaves),
+                "done_chunks": done_count,
+                "anchored_chunks": anchored_count,
+                "output_path": out_file,
+                "text": assembled if output_path is None else None,
+                "char_count": len(assembled),
+            }
 
     def import_manual_fixes(self, project_id: str, file_path: str | Path) -> Dict[str, Any]:
         """Reverse-parse manually edited anchor blocks and write back to checkpoint.json."""
@@ -3316,7 +3830,10 @@ class TranslatorEngine:
                 "stage": checkpoint["stage"],
             }
 
-    # --- External OpenAI-Compatible API: Connectivity Test & Background Fallback ---
+    # --- External OpenAI-Compatible API: Connectivity Test & 4-Stage Auto-Translate Flywheel ---
+
+    class _TaskCancelledError(Exception):
+        """Internal sentinel exception raised when a background task cancel_event fires."""
 
     def test_external_api(
         self,
@@ -3324,11 +3841,11 @@ class TranslatorEngine:
         timeout_sec: float = 15.0,
     ) -> Dict[str, Any]:
         """Test external OpenAI-compatible API connectivity with strict <= 15s timeout."""
-        base_url = str(profile_payload.get("base_url") or "").strip().rstrip("/")
+        url = _normalize_chat_url(str(profile_payload.get("base_url") or ""))
         model = str(profile_payload.get("model") or "").strip()
         api_key = str(profile_payload.get("api_key") or "").strip()
 
-        if not base_url or not model:
+        if not url or not model:
             return {
                 "ok": False,
                 "status_code": None,
@@ -3338,15 +3855,16 @@ class TranslatorEngine:
             }
 
         effective_timeout = min(15.0, max(0.1, float(timeout_sec)))
-        url = f"{base_url}/chat/completions"
-        body = json.dumps(
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": "Reply OK"}],
-                "max_tokens": 8,
-                "temperature": 0,
-            }
-        ).encode("utf-8")
+        test_req_body: Dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply OK"}],
+            "max_tokens": 8,
+            "temperature": 0,
+        }
+        re_val = str(profile_payload.get("reasoning_effort") or "").strip().lower()
+        if re_val in ("none", "low", "medium", "high"):
+            test_req_body["reasoning_effort"] = re_val
+        body = json.dumps(test_req_body).encode("utf-8")
 
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -3422,6 +3940,126 @@ class TranslatorEngine:
                 "error": str(exc),
             }
 
+    def _build_static_system_prompt(
+        self,
+        project_id: str,
+        rules: Dict[str, Any],
+    ) -> str:
+        """Build a task-level byte-identical static system prompt to maximize KV cache hit rate.
+
+        Contains: global rules + style_guide_md (up to 24,000 chars) + characters + full static glossary.
+        Never runs per-chunk dynamic glossary matching.
+        """
+        p = self._paths(project_id)
+        style_guide = p["style_guide"].read_text(encoding="utf-8") if p["style_guide"].exists() else ""
+
+        sys_parts = [
+            f"You are a professional literary translator translating from {rules.get('source_lang', 'ja')} to {rules.get('target_lang', 'zh-CN')}.",
+            "Output ONLY the translated text preserving original line breaks, speaker tags, and quote formatting. No explanations, no notes, and no Markdown code fences.",
+            "If <prev_context> or <prev_context_source_only> is provided in the user message, use it strictly as continuity reference and NEVER translate or repeat it.",
+        ]
+        if style_guide.strip():
+            sys_parts.append(f"\n[Style Guide]\n{style_guide[:MAX_EXTERNAL_STYLE_GUIDE_CHARS]}")
+        elif rules.get("style_summary"):
+            sys_parts.append(f"\n[Style Summary]\n{rules['style_summary']}")
+
+        characters = rules.get("characters") or []
+        if characters:
+            char_lines = []
+            for c in characters:
+                if not isinstance(c, dict):
+                    continue
+                sname = str(c.get("source_name") or "").strip()
+                if not sname:
+                    continue
+                char_lines.append(
+                    f"- {sname} -> {c.get('target_name', '')}: {c.get('persona', '')} "
+                    f"(1st: {c.get('first_person', '')})"
+                )
+            if char_lines:
+                sys_parts.append("\n[Characters]\n" + "\n".join(char_lines))
+
+        glossary = rules.get("glossary") or []
+        if glossary:
+            gl_lines = []
+            for g in glossary:
+                if not isinstance(g, dict):
+                    continue
+                src = str(g.get("src") or "").strip()
+                dst = str(g.get("dst") or "").strip()
+                if not src:
+                    continue
+                info = str(g.get("info") or "").strip()
+                if info:
+                    gl_lines.append(f"- {src} => {dst} ({info})")
+                else:
+                    gl_lines.append(f"- {src} => {dst}")
+            if gl_lines:
+                sys_parts.append("\n[Glossary]\n" + "\n".join(gl_lines))
+
+        return "\n".join(sys_parts)
+
+    @staticmethod
+    def _build_chunk_user_message(
+        source_text: str,
+        prev_context: str = "",
+        prev_is_source_fallback: bool = False,
+    ) -> Dict[str, str]:
+        """Build a chunk user message placing any dynamic continuity context strictly in user content."""
+        user_parts: List[str] = []
+        if prev_context:
+            if prev_is_source_fallback:
+                user_parts.append(
+                    "<prev_context_source_only>\n"
+                    "[Previous chunk is still translating. Below are the last lines of the previous source text "
+                    "for continuity reference ONLY — DO NOT translate or repeat them.]\n"
+                    f"{prev_context}\n"
+                    "</prev_context_source_only>"
+                )
+            else:
+                user_parts.append(
+                    "<prev_context>\n"
+                    "[Translated tail of the previous chunk for continuity reference ONLY — DO NOT repeat.]\n"
+                    f"{prev_context}\n"
+                    "</prev_context>"
+                )
+        user_parts.append("<source_text>\n" + source_text + "\n</source_text>")
+        return {"role": "user", "content": "\n\n".join(user_parts)}
+
+    def _get_prev_context_with_fallback(
+        self,
+        chunks_doc: Dict[str, Any],
+        checkpoint: Dict[str, Any],
+        chunk_id: str,
+        max_lines: int = 5,
+        max_chars: int = 400,
+    ) -> Tuple[str, bool]:
+        """Return (prev_tail_snippet, is_source_fallback) using done translation or falling back to source tail."""
+        leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+        for idx, leaf in enumerate(leaves):
+            if leaf["chunk_id"] == chunk_id:
+                if idx == 0:
+                    return "", False
+                prev_leaf = leaves[idx - 1]
+                prev_state = prev_leaf["state"]
+                prev_status = prev_state.get("status", "")
+                prev_text = str(prev_state.get("text") or "")
+                if prev_status in ("done", "done_external") and prev_text.strip():
+                    non_empty = [ln for ln in prev_text.splitlines() if ln.strip()]
+                    snippet = "\n".join(non_empty[-max_lines:])
+                    if len(snippet) > max_chars:
+                        snippet = snippet[-max_chars:]
+                    return snippet, False
+                prev_src = str(prev_leaf.get("source_text") or "")
+                if prev_src.strip():
+                    non_empty = [ln for ln in prev_src.splitlines() if ln.strip()]
+                    snippet = "\n".join(non_empty[-max_lines:])
+                    if len(snippet) > max_chars:
+                        snippet = snippet[-max_chars:]
+                    return snippet, True
+                return "", False
+        return "", False
+
     def _build_external_messages(
         self,
         project_id: str,
@@ -3429,42 +4067,21 @@ class TranslatorEngine:
         chunks_doc: Dict[str, Any],
         checkpoint: Dict[str, Any],
         rules: Dict[str, Any],
+        static_system_prompt: Optional[str] = None,
     ) -> List[Dict[str, str]]:
-        p = self._paths(project_id)
-        style_guide = p["style_guide"].read_text(encoding="utf-8") if p["style_guide"].exists() else ""
+        """Build [system(static), user(prev_context + source_text)] for external API calls."""
+        sys_prompt = (
+            static_system_prompt
+            if static_system_prompt is not None
+            else self._build_static_system_prompt(project_id, rules)
+        )
         src_text = self._get_chunk_source_text(chunks_doc, checkpoint, chunk_id)
-        matched_gl = match_glossary_for_chunk(src_text, rules.get("glossary", []))
-        prev_ctx = self._get_prev_context(chunks_doc, checkpoint, chunk_id, max_lines=5)
-
-        sys_parts = [
-            f"You are a professional literary translator translating from {rules.get('source_lang', 'ja')} to {rules.get('target_lang', 'zh-CN')}.",
-            "Output ONLY the translated text preserving original line breaks, speaker tags, and quote formatting. No explanations.",
-        ]
-        if style_guide:
-            sys_parts.append(f"\n[Style Guide]\n{style_guide[:4000]}")
-        elif rules.get("style_summary"):
-            sys_parts.append(f"\n[Style Summary]\n{rules['style_summary']}")
-
-        if rules.get("characters"):
-            char_lines = []
-            for c in rules["characters"][:30]:
-                char_lines.append(
-                    f"- {c.get('source_name')} -> {c.get('target_name')}: {c.get('persona', '')} "
-                    f"(1st: {c.get('first_person', '')})"
-                )
-            sys_parts.append("\n[Characters]\n" + "\n".join(char_lines))
-
-        user_parts = []
-        if matched_gl:
-            gl_lines = [f"- {g['src']} => {g['dst']} ({g.get('info', '')})" for g in matched_gl]
-            user_parts.append("<glossary>\n" + "\n".join(gl_lines) + "\n</glossary>")
-        if prev_ctx:
-            user_parts.append("<prev_context>\n" + prev_ctx + "\n</prev_context>")
-        user_parts.append("<source_text>\n" + src_text + "\n</source_text>")
-
+        prev_ctx, is_src_fallback = self._get_prev_context_with_fallback(
+            chunks_doc, checkpoint, chunk_id, max_lines=5
+        )
         return [
-            {"role": "system", "content": "\n".join(sys_parts)},
-            {"role": "user", "content": "\n\n".join(user_parts)},
+            {"role": "system", "content": sys_prompt},
+            self._build_chunk_user_message(src_text, prev_ctx, is_src_fallback),
         ]
 
     def _call_external_completion(
@@ -3472,25 +4089,38 @@ class TranslatorEngine:
         profile: Dict[str, Any],
         messages: List[Dict[str, str]],
         timeout_override: Optional[float] = None,
+        temperature_override: Optional[float] = None,
     ) -> str:
-        base_url = str(profile.get("base_url") or "").strip().rstrip("/")
+        url = _normalize_chat_url(str(profile.get("base_url") or ""))
         model = str(profile.get("model") or "").strip()
         api_key = str(profile.get("api_key") or "").strip()
-        temperature = float(profile.get("temperature", 0.3))
-        if timeout_override is not None:
-            timeout = float(timeout_override)
-        else:
-            raw_t = float(profile.get("timeout_sec", 90))
-            timeout = max(60.0, min(90.0, raw_t))
+        if not url or not model:
+            raise ValueError("External API profile requires both base_url and model.")
 
-        url = f"{base_url}/chat/completions"
-        payload = json.dumps(
-            {
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-            }
-        ).encode("utf-8")
+        temperature = (
+            float(temperature_override)
+            if temperature_override is not None
+            else float(profile.get("temperature", 0.3))
+        )
+        if timeout_override is not None:
+            timeout = max(0.1, float(timeout_override))
+        else:
+            raw_val = profile.get("timeout_sec")
+            try:
+                raw_t = float(raw_val) if raw_val is not None else DEFAULT_EXTERNAL_TIMEOUT_SEC
+            except (TypeError, ValueError):
+                raw_t = DEFAULT_EXTERNAL_TIMEOUT_SEC
+            timeout = max(MIN_EXTERNAL_TIMEOUT_SEC, min(MAX_EXTERNAL_TIMEOUT_SEC, raw_t))
+
+        req_body: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        re_val = str(profile.get("reasoning_effort") or "").strip().lower()
+        if re_val in ("none", "low", "medium", "high"):
+            req_body["reasoning_effort"] = re_val
+        payload = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -3508,80 +4138,766 @@ class TranslatorEngine:
                 raise RuntimeError("External API returned empty translation text.")
             return text
 
+    def _call_external_completion_with_retry(
+        self,
+        profile: Dict[str, Any],
+        messages: List[Dict[str, str]],
+        cancel_event: threading.Event,
+        timeout_override: Optional[float] = None,
+        temperature_override: Optional[float] = None,
+        max_retries: int = EXTERNAL_MAX_RETRIES,
+    ) -> str:
+        """Call external completion with exponential backoff on 429/5xx/timeout, interruptible via cancel_event."""
+        retries = max(0, int(max_retries))
+        for attempt in range(retries + 1):
+            if cancel_event.is_set():
+                raise self._TaskCancelledError("External translation task cancelled.")
+            try:
+                return self._call_external_completion(
+                    profile=profile,
+                    messages=messages,
+                    timeout_override=timeout_override,
+                    temperature_override=temperature_override,
+                )
+            except urllib.error.HTTPError as exc:
+                retryable = exc.code == 429 or (500 <= exc.code < 600)
+                if not retryable or attempt >= retries:
+                    raise
+            except (TimeoutError, socket.timeout, urllib.error.URLError):
+                if attempt >= retries:
+                    raise
+            # Exponential backoff interruptible immediately by cancel_event
+            delay = max(0.01, float(self._retry_base_delay)) * (2 ** attempt)
+            if cancel_event.wait(delay):
+                raise self._TaskCancelledError("External translation task cancelled during backoff.")
+        raise RuntimeError("External API retry loop exited unexpectedly.")
+
+    @staticmethod
+    def _is_suspected_nsfw_or_moan_chunk(text: str) -> Tuple[bool, int]:
+        """Lightweight heuristic filter for high-density moaning/onomatopoeia or suspected H-scene chunks."""
+        if not text:
+            return False, 0
+        hearts = text.count("♡") + text.count("♥")
+        moan_hits = len(_NSFW_MOAN_TOKEN_RE.findall(text))
+        non_empty = [ln for ln in text.splitlines() if ln.strip()]
+        gasp_lines = sum(1 for ln in non_empty if _SHORT_GASP_LINE_RE.match(ln))
+        gasp_ratio = (gasp_lines / len(non_empty)) if len(non_empty) >= 4 else 0.0
+        penalty = moan_hits + hearts * 2 + gasp_lines
+        flagged = hearts >= 3 or moan_hits >= 4 or gasp_ratio > 0.25
+        return flagged, penalty
+
+    @classmethod
+    def _prescore_exemplar_candidates(
+        cls,
+        leaves: List[Dict[str, Any]],
+        max_candidates: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Zero-cost Python pre-screening for safe, dialogue-rich, multi-character exemplar candidates."""
+        scored: List[Dict[str, Any]] = []
+        for idx, lf in enumerate(leaves):
+            text = str(lf.get("source_text") or "")
+            non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if not non_empty:
+                continue
+            dialogue_lines = sum(
+                1
+                for ln in non_empty
+                if ("「" in ln or "『" in ln or "“" in ln or extract_speaker_from_line(ln) is not None)
+            )
+            dialogue_ratio = dialogue_lines / max(1, len(non_empty))
+            speakers = set(_INLINE_SPEAKER_TAG_RE.findall(text))
+            for ln in non_empty:
+                sp = extract_speaker_from_line(ln)
+                if sp:
+                    speakers.add(sp)
+            unique_speakers = len(speakers)
+            flagged, nsfw_penalty = cls._is_suspected_nsfw_or_moan_chunk(text)
+            score = unique_speakers * 2.5 + dialogue_ratio * 5.0 + min(len(text), 3000) / 3000.0
+            scored.append(
+                {
+                    "chunk_id": lf["chunk_id"],
+                    "index": idx,
+                    "source_text": text,
+                    "dialogue_ratio": round(dialogue_ratio, 4),
+                    "unique_speakers": unique_speakers,
+                    "flagged": flagged,
+                    "nsfw_penalty": nsfw_penalty,
+                    "score": round(score, 4),
+                }
+            )
+
+        safe = [item for item in scored if not item["flagged"]]
+        pool = safe if safe else sorted(scored, key=lambda x: (x["nsfw_penalty"], -x["score"], x["index"]))
+        if safe:
+            pool.sort(key=lambda x: (-x["score"], x["index"]))
+        return pool[: max(1, min(max_candidates, len(pool)))]
+
+    def _select_exemplar_candidates_with_model(
+        self,
+        profile: Dict[str, Any],
+        candidates: List[Dict[str, Any]],
+        cancel_event: threading.Event,
+        timeout_override: Optional[float] = None,
+    ) -> List[str]:
+        """Stage 1 disposable one-shot selection via main cheap model; falls back to Python prescore top 2."""
+        fallback_ids = [c["chunk_id"] for c in candidates[:2]]
+        if len(candidates) <= 1:
+            return fallback_ids
+
+        valid_set = {c["chunk_id"] for c in candidates}
+        cand_blocks: List[str] = []
+        for c in candidates:
+            excerpt = c["source_text"][:700]
+            cand_blocks.append(
+                f"--- CANDIDATE chunk_id={c['chunk_id']} (speakers={c['unique_speakers']}, "
+                f"dialogue_ratio={c['dialogue_ratio']}) ---\n{excerpt}"
+            )
+        selection_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are selecting translation exemplar chunks for a literary/Galgame translation pipeline. "
+                    "From the provided candidates, choose the top 2 chunk_ids that are: "
+                    "(1) completely safe (non-explicit, non-H, non-NSFW), "
+                    "(2) richest in character interaction and tone/honorific contrast. "
+                    'Return ONLY valid JSON: {"top_chunk_ids": ["<best_id>", "<second_id>"]}.'
+                ),
+            },
+            {
+                "role": "user",
+                "content": "\n\n".join(cand_blocks),
+            },
+        ]
+
+        try:
+            raw = self._call_external_completion_with_retry(
+                profile=profile,
+                messages=selection_messages,
+                cancel_event=cancel_event,
+                timeout_override=timeout_override,
+                temperature_override=0.0,
+                max_retries=1,
+            )
+            cleaned = _clean_external_output(raw)
+            parsed: Any = None
+            try:
+                parsed = json.loads(cleaned)
+            except json.JSONDecodeError:
+                m_obj = re.search(r"\{.*\}", cleaned, re.S)
+                m_arr = re.search(r"\[.*\]", cleaned, re.S)
+                if m_obj:
+                    parsed = json.loads(m_obj.group(0))
+                elif m_arr:
+                    parsed = json.loads(m_arr.group(0))
+
+            picked: List[str] = []
+            raw_list: Any = None
+            if isinstance(parsed, dict):
+                raw_list = parsed.get("top_chunk_ids") or parsed.get("chunk_ids") or parsed.get("ids")
+            elif isinstance(parsed, list):
+                raw_list = parsed
+
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    cid = str(item).strip()
+                    if cid in valid_set and cid not in picked:
+                        picked.append(cid)
+                    if len(picked) >= 2:
+                        break
+
+            for fb in fallback_ids:
+                if len(picked) >= 2:
+                    break
+                if fb not in picked:
+                    picked.append(fb)
+            return picked[:2] if picked else fallback_ids
+        except self._TaskCancelledError:
+            raise
+        except Exception:
+            return fallback_ids
+
+    def _record_external_chunk_result(
+        self,
+        project_id: str,
+        task_state: Dict[str, Any],
+        chunk_id: str,
+        src_text: str,
+        cleaned_text: str,
+        active_profile: Dict[str, Any],
+        translated_by: str = "external",
+        set_as_exemplar: bool = False,
+        write_exemplar_preview: bool = False,
+    ) -> Dict[str, Any]:
+        """Evaluate cleaned translation, atomically persist checkpoint, and update task_state under lock."""
+        ev = evaluate_translation(src_text, cleaned_text)
+        with self._lock:
+            p = self._paths(project_id)
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            entry = checkpoint["chunks"][chunk_id]
+            entry["text"] = cleaned_text
+            entry["status"] = ev["status"]
+            entry["provider"] = f"external:{active_profile['id']}"
+            entry["translated_by"] = translated_by
+            entry["manually_edited"] = False
+            entry["len_ratio"] = ev["len_ratio"]
+            entry["reason"] = ev["reason"]
+            entry["attempts"] = int(entry.get("attempts", 0)) + 1
+            entry["updated_at"] = int(time.time())
+
+            if set_as_exemplar and ev["status"] == "done":
+                checkpoint["exemplar_chunk_id"] = chunk_id
+                task_state["exemplar_chunk_id"] = chunk_id
+
+            if checkpoint.get("stage") in ("init", "rules_ready", "pilot_approved"):
+                checkpoint["stage"] = "running"
+
+            leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+            if leaves and all(
+                lf["state"].get("status") in ("done", "done_external") for lf in leaves
+            ):
+                checkpoint["stage"] = "completed"
+
+            atomic_write_json(p["checkpoint"], checkpoint)
+            if (set_as_exemplar or write_exemplar_preview) and ev["status"] == "done":
+                atomic_write_text(p["exemplar_preview"], cleaned_text)
+
+            if chunk_id not in task_state["completed"]:
+                task_state["completed"].append(chunk_id)
+            task_state["failed"].pop(chunk_id, None)
+            task_state["abnormal_chunk_ids"] = [
+                lf["chunk_id"]
+                for lf in leaves
+                if lf["state"].get("status") in ("refused", "blocked", "suspect")
+            ]
+        return ev
+
+    def _record_external_chunk_failure(
+        self,
+        project_id: str,
+        task_state: Dict[str, Any],
+        chunk_id: str,
+        error_msg: str,
+    ) -> None:
+        short_err = str(error_msg or "Unknown error").strip()[:160]
+        with self._lock:
+            task_state["failed"][chunk_id] = short_err[:80]
+            task_state["last_error"] = short_err
+            try:
+                p = self._paths(project_id)
+                _, checkpoint, _ = self._load_project_docs(project_id)
+                if chunk_id in checkpoint.get("chunks", {}):
+                    checkpoint["chunks"][chunk_id]["reason"] = f"External API error: {short_err}"
+                    checkpoint["chunks"][chunk_id]["updated_at"] = int(time.time())
+                    atomic_write_json(p["checkpoint"], checkpoint)
+            except Exception:
+                pass
+
     def start_external_translate(
         self,
         project_id: str,
-        chunk_ids: Iterable[str],
+        chunk_ids: Optional[Iterable[str]] = None,
         api_profile_id: Optional[str] = None,
         timeout_override: Optional[float] = None,
+        execution_mode: str = "concurrent",
+        concurrency: int = 3,
+        scope: Optional[str] = None,
+        lead_api_id: Optional[str] = None,
+        use_exemplar: Optional[bool] = None,
+        epoch_max_chunks: int = 8,
+        epoch_max_chars: int = 30000,
     ) -> Dict[str, Any]:
-        """Dispatch external API fallback translation in a non-blocking background thread."""
-        profile = self._find_api_profile(api_profile_id)
-        cid_list = [str(c) for c in chunk_ids]
-        task_id = f"ext_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        """Dispatch 4-stage external API auto-translation in a non-blocking background thread."""
+        eff_mode = str(execution_mode or "concurrent").strip().lower()
+        if eff_mode not in ("concurrent", "epoch"):
+            raise ValueError(f"Unsupported execution_mode: {execution_mode!r}. Use 'concurrent' or 'epoch'.")
 
-        task_state: Dict[str, Any] = {
-            "task_id": task_id,
-            "project_id": project_id,
-            "api_profile_id": profile["id"],
-            "chunk_ids": cid_list,
-            "status": "running",
-            "completed": [],
-            "failed": {},
-            "started_at": time.time(),
-            "finished_at": None,
-        }
+        eff_concurrency = 1 if eff_mode == "epoch" else max(1, min(8, int(concurrency or 3)))
+        eff_epoch_max_chunks = max(1, int(epoch_max_chunks or 8))
+        eff_epoch_max_chars = max(1000, int(epoch_max_chars or 30000))
+
+        explicit_cids = [str(c).strip() for c in (chunk_ids or []) if str(c).strip()]
+        if scope is None:
+            eff_scope = "custom" if explicit_cids else "pending"
+        else:
+            eff_scope = str(scope).strip().lower()
+            if eff_scope not in ("pending", "abnormal", "pilot_only", "custom"):
+                raise ValueError(f"Unsupported scope: {scope!r}. Use pending/abnormal/pilot_only/custom.")
+
+        profile = self._find_api_profile(api_profile_id)
+        lead_id_clean = str(lead_api_id or "").strip()
+        lead_profile = self._find_api_profile(lead_id_clean) if lead_id_clean else None
+
         with self._lock:
+            # Per-project re-entrancy guard: at most 1 running/pausing external task per project_id
+            for existing in self._bg_tasks.values():
+                if existing.get("project_id") == project_id and existing.get("status") in ("running", "pausing"):
+                    return {
+                        "ok": False,
+                        "rejected": True,
+                        "reason": "task_already_running",
+                        "message": f"Project '{project_id}' already has an active external task ({existing.get('status')}).",
+                        "task_id": existing["task_id"],
+                        "existing_task_id": existing["task_id"],
+                        "status": "already_running",
+                        "project_id": project_id,
+                    }
+
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+            leaf_map = {lf["chunk_id"]: lf for lf in leaves}
+
+            existing_ex_id = str(checkpoint.get("exemplar_chunk_id") or "").strip()
+            existing_ex_valid = bool(
+                existing_ex_id
+                and existing_ex_id in checkpoint.get("chunks", {})
+                and checkpoint["chunks"][existing_ex_id].get("status") in ("done", "done_external")
+                and str(checkpoint["chunks"][existing_ex_id].get("text") or "").strip()
+            )
+            if use_exemplar is None:
+                eff_use_exemplar = bool(lead_profile is not None or existing_ex_valid)
+            else:
+                eff_use_exemplar = bool(use_exemplar)
+
+            abnormal_initial_status: Dict[str, str] = {}
+            if eff_scope == "custom":
+                seen: set = set()
+                cid_list: List[str] = []
+                for cid in explicit_cids:
+                    if cid in leaf_map and cid not in seen:
+                        seen.add(cid)
+                        cid_list.append(cid)
+            elif eff_scope == "pending":
+                cid_list = [
+                    lf["chunk_id"]
+                    for lf in leaves
+                    if lf["state"].get("status") in ("pending", "retry_pending")
+                ]
+            elif eff_scope == "abnormal":
+                cid_list = []
+                for lf in leaves:
+                    st = lf["state"].get("status")
+                    if st in ("refused", "suspect", "blocked"):
+                        cid_list.append(lf["chunk_id"])
+                        abnormal_initial_status[lf["chunk_id"]] = st
+            else:  # pilot_only
+                pending_leaves = [
+                    lf["chunk_id"]
+                    for lf in leaves
+                    if lf["state"].get("status") in ("pending", "retry_pending")
+                ]
+                cid_list = pending_leaves[:1] if pending_leaves else ([leaves[0]["chunk_id"]] if leaves else [])
+
+            task_id = f"ext_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+            cancel_event = threading.Event()
+            task_state: Dict[str, Any] = {
+                "task_id": task_id,
+                "project_id": project_id,
+                "api_profile_id": profile["id"],
+                "lead_api_id": lead_profile["id"] if lead_profile else "",
+                "execution_mode": eff_mode,
+                "concurrency": eff_concurrency,
+                "scope": eff_scope,
+                "chunk_ids": list(cid_list),
+                "total": len(cid_list),
+                "status": "running",
+                "phase": "initializing",
+                "completed": [],
+                "failed": {},
+                "running_chunks": [],
+                "exemplar_chunk_id": existing_ex_id if existing_ex_valid else "",
+                "abnormal_chunk_ids": [
+                    lf["chunk_id"]
+                    for lf in leaves
+                    if lf["state"].get("status") in ("refused", "blocked", "suspect")
+                ],
+                "exported_path": "",
+                "last_error": "",
+                "cancel_requested": False,
+                "started_at": time.time(),
+                "finished_at": None,
+            }
             self._bg_tasks[task_id] = task_state
+            self._bg_cancel_events[task_id] = cancel_event
+
+        def _set_phase(phase_name: str) -> None:
+            with self._lock:
+                if not cancel_event.is_set() or phase_name in ("pausing", "paused", "cancelling", "cancelled"):
+                    task_state["phase"] = phase_name
+
+        def _mark_running(cid: str, active: bool) -> None:
+            with self._lock:
+                rc: List[str] = task_state["running_chunks"]
+                if active:
+                    if cid not in rc:
+                        rc.append(cid)
+                else:
+                    if cid in rc:
+                        rc.remove(cid)
 
         def _worker() -> None:
             try:
-                for cid in cid_list:
+                with self._lock:
+                    chunks_doc_0, checkpoint_0, rules_0 = self._load_project_docs(project_id)
+                    leaves_0 = self._iter_leaf_chunks(chunks_doc_0, checkpoint_0)
+                    static_system_prompt = self._build_static_system_prompt(project_id, rules_0)
+                    persisted_ex = str(checkpoint_0.get("exemplar_chunk_id") or "").strip()
+                    has_persisted_ex = bool(
+                        persisted_ex
+                        and persisted_ex in checkpoint_0.get("chunks", {})
+                        and checkpoint_0["chunks"][persisted_ex].get("status") in ("done", "done_external")
+                        and str(checkpoint_0["chunks"][persisted_ex].get("text") or "").strip()
+                    )
+
+                exemplar_cid = persisted_ex if has_persisted_ex else ""
+
+                # -----------------------------------------------------------
+                # Stage 1 & 2: Disposable Exemplar Selection + Lead Model Pilot
+                # -----------------------------------------------------------
+                need_lead_stage12 = (
+                    eff_use_exemplar
+                    and lead_profile is not None
+                    and eff_scope not in ("abnormal", "custom")
+                    and not has_persisted_ex
+                    and len(leaves_0) >= 3
+                )
+
+                if need_lead_stage12:
+                    if cancel_event.is_set():
+                        raise self._TaskCancelledError()
+                    _set_phase("selecting_exemplar")
+                    pending_pool = [
+                        lf
+                        for lf in leaves_0
+                        if lf["state"].get("status") in ("pending", "retry_pending")
+                    ]
+                    cand_pool = pending_pool if len(pending_pool) >= 3 else leaves_0
+                    prescored = self._prescore_exemplar_candidates(cand_pool, max_candidates=5)
+                    top2_ids = self._select_exemplar_candidates_with_model(
+                        profile=profile,
+                        candidates=prescored,
+                        cancel_event=cancel_event,
+                        timeout_override=timeout_override,
+                    )
+
+                    _set_phase("pilot_exemplar")
+                    pilot_errors: List[str] = []
+                    for cand_cid in top2_ids:
+                        if cancel_event.is_set():
+                            raise self._TaskCancelledError()
+                        with self._lock:
+                            cd_p, cp_p, _ = self._load_project_docs(project_id)
+                            cand_src = self._get_chunk_source_text(cd_p, cp_p, cand_cid)
+                        pilot_msgs = [
+                            {"role": "system", "content": static_system_prompt},
+                            self._build_chunk_user_message(cand_src),
+                        ]
+                        _mark_running(cand_cid, True)
+                        try:
+                            raw_pilot = self._call_external_completion_with_retry(
+                                profile=lead_profile,
+                                messages=pilot_msgs,
+                                cancel_event=cancel_event,
+                                timeout_override=timeout_override,
+                            )
+                            cleaned_pilot = _clean_external_output(raw_pilot)
+                            ev_pilot = evaluate_translation(cand_src, cleaned_pilot)
+                            if ev_pilot["status"] == "done":
+                                self._record_external_chunk_result(
+                                    project_id=project_id,
+                                    task_state=task_state,
+                                    chunk_id=cand_cid,
+                                    src_text=cand_src,
+                                    cleaned_text=cleaned_pilot,
+                                    active_profile=lead_profile,
+                                    translated_by="lead_exemplar",
+                                    set_as_exemplar=True,
+                                )
+                                exemplar_cid = cand_cid
+                                if eff_scope == "pilot_only":
+                                    with self._lock:
+                                        task_state["chunk_ids"] = [cand_cid]
+                                        task_state["total"] = 1
+                                break
+                            pilot_errors.append(
+                                f"chunk {cand_cid} {ev_pilot['status']}: {ev_pilot.get('reason', '')}"
+                            )
+                        except self._TaskCancelledError:
+                            raise
+                        except Exception as exc:
+                            pilot_errors.append(f"chunk {cand_cid} error: {exc}")
+                        finally:
+                            _mark_running(cand_cid, False)
+
+                    if not exemplar_cid and pilot_errors:
+                        warn_msg = ("Lead exemplar fallback warning: " + "; ".join(pilot_errors))[:160]
+                        with self._lock:
+                            task_state["last_error"] = warn_msg
+                            if eff_scope == "pilot_only":
+                                target_fail_cid = top2_ids[0] if top2_ids else "pilot"
+                                task_state["failed"][target_fail_cid] = warn_msg[:80]
+
+                    if eff_scope == "pilot_only":
+                        return
+
+                elif eff_scope == "pilot_only":
+                    if cancel_event.is_set():
+                        raise self._TaskCancelledError()
+                    if lead_profile is not None and has_persisted_ex:
+                        # Already has a persisted done exemplar; nothing to redo
+                        with self._lock:
+                            task_state["exemplar_chunk_id"] = exemplar_cid
+                            task_state["chunk_ids"] = [exemplar_cid]
+                            task_state["total"] = 1
+                            if exemplar_cid not in task_state["completed"]:
+                                task_state["completed"].append(exemplar_cid)
+                        return
+                    if not cid_list:
+                        return
+                    target_cid = cid_list[0]
+                    pilot_prof = lead_profile if lead_profile is not None else profile
+                    pilot_by = "lead_exemplar" if lead_profile is not None else "external"
+                    _set_phase("pilot_exemplar")
+                    with self._lock:
+                        cd_p, cp_p, _ = self._load_project_docs(project_id)
+                        cand_src = self._get_chunk_source_text(cd_p, cp_p, target_cid)
+                    pilot_msgs = [
+                        {"role": "system", "content": static_system_prompt},
+                        self._build_chunk_user_message(cand_src),
+                    ]
+                    _mark_running(target_cid, True)
                     try:
-                        with self._lock:
-                            chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
-                            messages = self._build_external_messages(project_id, cid, chunks_doc, checkpoint, rules)
-                            src_text = self._get_chunk_source_text(chunks_doc, checkpoint, cid)
-
-                        translated = self._call_external_completion(
-                            profile, messages, timeout_override=timeout_override
+                        raw_p = self._call_external_completion_with_retry(
+                            profile=pilot_prof,
+                            messages=pilot_msgs,
+                            cancel_event=cancel_event,
+                            timeout_override=timeout_override,
                         )
-
-                        with self._lock:
-                            p = self._paths(project_id)
-                            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
-                            entry = checkpoint["chunks"][cid]
-                            entry["text"] = translated
-                            entry["status"] = "done_external"
-                            entry["provider"] = f"external:{profile['id']}"
-                            entry["len_ratio"] = round(len(translated.strip()) / max(1, len(src_text.strip())), 4)
-                            entry["reason"] = ""
-                            entry["attempts"] = int(entry.get("attempts", 0)) + 1
-                            entry["updated_at"] = int(time.time())
-
-                            leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
-                            if leaves and all(
-                                lf["state"].get("status") in ("done", "done_external") for lf in leaves
-                            ):
-                                checkpoint["stage"] = "completed"
-                            atomic_write_json(p["checkpoint"], checkpoint)
-                            task_state["completed"].append(cid)
+                        cleaned_p = _clean_external_output(raw_p)
+                        self._record_external_chunk_result(
+                            project_id=project_id,
+                            task_state=task_state,
+                            chunk_id=target_cid,
+                            src_text=cand_src,
+                            cleaned_text=cleaned_p,
+                            active_profile=pilot_prof,
+                            translated_by=pilot_by,
+                            set_as_exemplar=(lead_profile is not None),
+                            write_exemplar_preview=True,
+                        )
+                    except self._TaskCancelledError:
+                        raise
                     except Exception as exc:
+                        self._record_external_chunk_failure(project_id, task_state, target_cid, str(exc))
+                    finally:
+                        _mark_running(target_cid, False)
+                    return
+
+                # -----------------------------------------------------------
+                # Stage 3 & 4: Clean Fixed-Prefix Main Flywheel / Abnormal Routing
+                # -----------------------------------------------------------
+                fixed_prefix_messages: List[Dict[str, str]] = [
+                    {"role": "system", "content": static_system_prompt}
+                ]
+                if eff_use_exemplar and exemplar_cid:
+                    with self._lock:
+                        cd_ex, cp_ex, _ = self._load_project_docs(project_id)
+                        ex_entry = cp_ex.get("chunks", {}).get(exemplar_cid, {})
+                        if (
+                            ex_entry.get("status") in ("done", "done_external")
+                            and str(ex_entry.get("text") or "").strip()
+                        ):
+                            ex_src = self._get_chunk_source_text(cd_ex, cp_ex, exemplar_cid)
+                            ex_dst = str(ex_entry["text"])
+                            fixed_prefix_messages.append(self._build_chunk_user_message(ex_src))
+                            fixed_prefix_messages.append({"role": "assistant", "content": ex_dst})
+
+                # Exclude the exemplar chunk if it was just translated in Stage 2 of this same task
+                with self._lock:
+                    already_done_in_task = set(task_state["completed"])
+                remaining_ids = [cid for cid in cid_list if cid not in already_done_in_task]
+
+                def _profile_for_chunk(cid: str) -> Dict[str, Any]:
+                    if eff_scope == "abnormal":
+                        orig_st = abnormal_initial_status.get(cid, "")
+                        if orig_st == "suspect" and lead_profile is not None:
+                            return lead_profile
+                        # refused / blocked MUST stay on main permissive profile
+                        return profile
+                    return profile
+
+                def _translate_single_concurrent(cid: str) -> None:
+                    if cancel_event.is_set():
+                        return
+                    active_prof = _profile_for_chunk(cid)
+                    with self._lock:
+                        cd_c, cp_c, _ = self._load_project_docs(project_id)
+                        src_text = self._get_chunk_source_text(cd_c, cp_c, cid)
+                        prev_ctx, is_src_fb = self._get_prev_context_with_fallback(
+                            cd_c, cp_c, cid, max_lines=5
+                        )
+                    user_msg = self._build_chunk_user_message(src_text, prev_ctx, is_src_fb)
+                    req_messages = list(fixed_prefix_messages) + [user_msg]
+
+                    _mark_running(cid, True)
+                    try:
+                        raw_out = self._call_external_completion_with_retry(
+                            profile=active_prof,
+                            messages=req_messages,
+                            cancel_event=cancel_event,
+                            timeout_override=timeout_override,
+                        )
+                        cleaned_out = _clean_external_output(raw_out)
+                        self._record_external_chunk_result(
+                            project_id=project_id,
+                            task_state=task_state,
+                            chunk_id=cid,
+                            src_text=src_text,
+                            cleaned_text=cleaned_out,
+                            active_profile=active_prof,
+                            translated_by="external",
+                        )
+                    except self._TaskCancelledError:
+                        return
+                    except Exception as exc:
+                        self._record_external_chunk_failure(project_id, task_state, cid, str(exc))
+                    finally:
+                        _mark_running(cid, False)
+
+                if eff_mode == "epoch":
+                    _set_phase("translating")
+                    epoch_history: List[Tuple[Dict[str, str], Dict[str, str]]] = []
+                    for cid in remaining_ids:
+                        if cancel_event.is_set():
+                            raise self._TaskCancelledError()
+                        active_prof = _profile_for_chunk(cid)
                         with self._lock:
-                            task_state["failed"][cid] = str(exc)
-                            try:
-                                p = self._paths(project_id)
-                                _, checkpoint, _ = self._load_project_docs(project_id)
-                                if cid in checkpoint.get("chunks", {}):
-                                    checkpoint["chunks"][cid]["reason"] = f"External API error: {exc}"
-                                    checkpoint["chunks"][cid]["updated_at"] = int(time.time())
-                                    atomic_write_json(p["checkpoint"], checkpoint)
-                            except Exception:
-                                pass
+                            cd_c, cp_c, _ = self._load_project_docs(project_id)
+                            src_text = self._get_chunk_source_text(cd_c, cp_c, cid)
+                            prev_ctx, is_src_fb = self._get_prev_context_with_fallback(
+                                cd_c, cp_c, cid, max_lines=5
+                            )
+                        current_user_msg = self._build_chunk_user_message(src_text, prev_ctx, is_src_fb)
+                        req_messages = list(fixed_prefix_messages)
+                        for hist_u, hist_a in epoch_history:
+                            req_messages.append(hist_u)
+                            req_messages.append(hist_a)
+                        req_messages.append(current_user_msg)
+
+                        _mark_running(cid, True)
+                        try:
+                            raw_out = self._call_external_completion_with_retry(
+                                profile=active_prof,
+                                messages=req_messages,
+                                cancel_event=cancel_event,
+                                timeout_override=timeout_override,
+                            )
+                            cleaned_out = _clean_external_output(raw_out)
+                            ev = self._record_external_chunk_result(
+                                project_id=project_id,
+                                task_state=task_state,
+                                chunk_id=cid,
+                                src_text=src_text,
+                                cleaned_text=cleaned_out,
+                                active_profile=active_prof,
+                                translated_by="external",
+                            )
+                            # Anti-poisoning: append ONLY clean done turns to epoch_history
+                            if ev["status"] == "done":
+                                epoch_history.append(
+                                    (current_user_msg, {"role": "assistant", "content": cleaned_out})
+                                )
+                                hist_chars = sum(
+                                    len(u["content"]) + len(a["content"]) for u, a in epoch_history
+                                )
+                                if (
+                                    len(epoch_history) >= eff_epoch_max_chunks
+                                    or hist_chars >= eff_epoch_max_chars
+                                ):
+                                    epoch_history = epoch_history[-1:]
+                        except self._TaskCancelledError:
+                            raise
+                        except Exception as exc:
+                            self._record_external_chunk_failure(project_id, task_state, cid, str(exc))
+                        finally:
+                            _mark_running(cid, False)
+                else:
+                    # Concurrent mode: 1-chunk serial warmup when concurrency > 1 and > 1 chunks
+                    pool_ids = list(remaining_ids)
+                    if eff_concurrency > 1 and len(pool_ids) > 1:
+                        _set_phase("warmup")
+                        warmup_cid = pool_ids.pop(0)
+                        _translate_single_concurrent(warmup_cid)
+                        if cancel_event.is_set():
+                            raise self._TaskCancelledError()
+
+                    _set_phase("translating")
+                    if eff_concurrency <= 1 or len(pool_ids) <= 1:
+                        for cid in pool_ids:
+                            if cancel_event.is_set():
+                                raise self._TaskCancelledError()
+                            _translate_single_concurrent(cid)
+                    else:
+                        with ThreadPoolExecutor(max_workers=eff_concurrency) as executor:
+                            future_map = {
+                                executor.submit(_translate_single_concurrent, cid): cid
+                                for cid in pool_ids
+                            }
+                            for fut in as_completed(future_map):
+                                try:
+                                    fut.result()
+                                except Exception as exc:
+                                    cid = future_map[fut]
+                                    self._record_external_chunk_failure(
+                                        project_id, task_state, cid, str(exc)
+                                    )
+                                if cancel_event.is_set():
+                                    for pending_fut in future_map:
+                                        pending_fut.cancel()
+                                    break
+
+            except self._TaskCancelledError:
+                pass
+            except Exception as exc:
+                with self._lock:
+                    task_state["last_error"] = str(exc)[:160]
             finally:
                 with self._lock:
-                    task_state["status"] = "failed" if (task_state["failed"] and not task_state["completed"]) else "done"
-                    task_state["finished_at"] = time.time()
+                    task_state["running_chunks"] = []
+                    if cancel_event.is_set():
+                        task_state["status"] = "paused"
+                        task_state["phase"] = "paused"
+                        task_state["finished_at"] = time.time()
+                    else:
+                        # Refresh abnormal list and auto-export if no pending/in_progress leaves remain
+                        try:
+                            cd_end, cp_end, _ = self._load_project_docs(project_id)
+                            end_leaves = self._iter_leaf_chunks(cd_end, cp_end)
+                            task_state["abnormal_chunk_ids"] = [
+                                lf["chunk_id"]
+                                for lf in end_leaves
+                                if lf["state"].get("status") in ("refused", "blocked", "suspect")
+                            ]
+                            remaining_pending = sum(
+                                1
+                                for lf in end_leaves
+                                if lf["state"].get("status") in ("pending", "retry_pending", "in_progress")
+                            )
+                            if end_leaves and remaining_pending == 0:
+                                task_state["phase"] = "exporting"
+                                exp_info = self._auto_export_on_completion(project_id, end_leaves)
+                                task_state["exported_path"] = exp_info["export_path"]
+                                task_state["abnormal_chunk_ids"] = exp_info["abnormal_chunk_ids"]
+                        except Exception as exp_exc:
+                            if not task_state["last_error"]:
+                                task_state["last_error"] = f"Auto-export error: {exp_exc}"[:160]
+
+                        if task_state["failed"] and not task_state["completed"]:
+                            task_state["status"] = "failed"
+                            task_state["phase"] = "failed"
+                        else:
+                            task_state["status"] = "done"
+                            task_state["phase"] = "completed"
+                        task_state["finished_at"] = time.time()
 
         t = threading.Thread(target=_worker, name=f"ext-translate-{task_id}", daemon=True)
         with self._lock:
@@ -3589,22 +4905,241 @@ class TranslatorEngine:
         t.start()
 
         return {
+            "ok": True,
             "task_id": task_id,
             "status": "started",
             "project_id": project_id,
             "api_profile_id": profile["id"],
-            "chunk_ids": cid_list,
+            "lead_api_id": lead_profile["id"] if lead_profile else "",
+            "execution_mode": eff_mode,
+            "concurrency": eff_concurrency,
+            "scope": eff_scope,
+            "total": len(cid_list),
+            "chunk_ids": cid_list[:20],
         }
 
+    def cancel_external_task(
+        self,
+        task_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Request graceful cancellation of a running external translation task."""
+        with self._lock:
+            target_id = str(task_id or "").strip()
+            if not target_id:
+                pid = str(project_id or "").strip()
+                if not pid:
+                    raise ValueError("cancel_external_task requires task_id or project_id.")
+                # Prefer running task for project_id, otherwise latest task for project_id
+                running_match = None
+                latest_match = None
+                for tid, st in self._bg_tasks.items():
+                    if st.get("project_id") != pid:
+                        continue
+                    if st.get("status") in ("running", "pausing"):
+                        running_match = tid
+                        break
+                    if latest_match is None or float(st.get("started_at") or 0) >= float(
+                        self._bg_tasks[latest_match].get("started_at") or 0
+                    ):
+                        latest_match = tid
+                target_id = running_match or latest_match or ""
+                if not target_id:
+                    raise KeyError(f"No external translation task found for project: {pid}")
+
+            if target_id not in self._bg_tasks:
+                raise KeyError(f"Background task not found: {target_id}")
+
+            task_state = self._bg_tasks[target_id]
+            cancel_event = self._bg_cancel_events.get(target_id)
+            if cancel_event is not None:
+                cancel_event.set()
+            task_state["cancel_requested"] = True
+            in_flight = len(task_state.get("running_chunks") or [])
+            if task_state.get("status") == "running":
+                if in_flight > 0:
+                    task_state["status"] = "pausing"
+                    task_state["phase"] = "pausing"
+                else:
+                    task_state["status"] = "paused"
+                    task_state["phase"] = "paused"
+            return {
+                "ok": True,
+                "task_id": target_id,
+                "project_id": task_state["project_id"],
+                "cancel_requested": True,
+                "status": task_state["status"],
+                "phase": task_state["phase"],
+                "in_flight_count": in_flight,
+            }
+
+    def start_new_external_job(
+        self,
+        source_path: Optional[str] = None,
+        project_id: Optional[str] = None,
+        guide_path: Optional[str] = None,
+        guide_text: Optional[str] = None,
+        style_guide_ids: Optional[List[str]] = None,
+        work_project_id: Optional[str] = None,
+        supplementary_guide: Optional[str] = None,
+        glossary_path: Optional[str] = None,
+        target_chars: int = DEFAULT_TARGET_CHARS,
+        max_chars: int = DEFAULT_MAX_CHARS,
+        chunks_per_volume: int = DEFAULT_CHUNKS_PER_VOLUME,
+        source_lang: str = "ja",
+        target_lang: str = "zh-CN",
+        api_id: Optional[str] = None,
+        api_profile_id: Optional[str] = None,
+        lead_api_id: Optional[str] = None,
+        execution_mode: str = "concurrent",
+        concurrency: int = 3,
+        scope: str = "pending",
+        use_exemplar: Optional[bool] = None,
+        epoch_max_chunks: int = 8,
+        epoch_max_chars: int = 30000,
+        timeout_override: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """One-click external API job creation (init_sample + guide injection + start_external_translate) without LLM."""
+        eff_api_id = str(api_id or api_profile_id or "").strip() or None
+        eff_lead_id = str(lead_api_id or "").strip() or None
+        # Validate API profiles upfront so invalid profiles never create orphan jobs
+        self._find_api_profile(eff_api_id)
+        if eff_lead_id:
+            self._find_api_profile(eff_lead_id)
+
+        eff_guide_text = guide_text
+        supp_clean = str(supplementary_guide or "").strip()
+        if supp_clean:
+            if eff_guide_text and str(eff_guide_text).strip():
+                eff_guide_text = f"{str(eff_guide_text).strip()}\n\n---\n\n{supp_clean}"
+            else:
+                eff_guide_text = supp_clean
+
+        init_res = self.init_sample(
+            source_path=source_path,
+            project_id=project_id,
+            guide_path=guide_path,
+            guide_text=eff_guide_text,
+            style_guide_ids=style_guide_ids,
+            work_project_id=work_project_id,
+            glossary_path=glossary_path,
+            target_chars=target_chars,
+            max_chars=max_chars,
+            chunks_per_volume=chunks_per_volume,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            ui_alive=True,
+            use_stale_preset=True,
+            auto_extract=True,
+        )
+        if init_res.get("missing_source_path") or init_res.get("preset_stale") or init_res.get("awaiting_style_guide"):
+            return {"ok": False, **init_res}
+
+        resolved_pid = str(init_res["project_id"])
+        task_res = self.start_external_translate(
+            project_id=resolved_pid,
+            api_profile_id=eff_api_id,
+            lead_api_id=eff_lead_id,
+            execution_mode=execution_mode,
+            concurrency=concurrency,
+            scope=scope,
+            use_exemplar=use_exemplar,
+            epoch_max_chunks=epoch_max_chunks,
+            epoch_max_chars=epoch_max_chars,
+            timeout_override=timeout_override,
+        )
+        return {
+            "ok": not bool(task_res.get("rejected")),
+            "rejected": bool(task_res.get("rejected", False)),
+            "project_id": resolved_pid,
+            "task_id": task_res["task_id"],
+            "status": task_res["status"],
+            "file_name": init_res.get("file_name", ""),
+            "total_chars": int(init_res.get("total_chars", 0)),
+            "total_chunks": int(init_res.get("total_chunks", 0)),
+            "total_volumes": int(init_res.get("total_volumes", 0)),
+            "guide_source": init_res.get("guide_source", ""),
+            "api_profile_id": task_res.get("api_profile_id", ""),
+            "lead_api_id": task_res.get("lead_api_id", ""),
+            "execution_mode": task_res.get("execution_mode", execution_mode),
+            "concurrency": int(task_res.get("concurrency", concurrency)),
+            "scope": task_res.get("scope", scope),
+        }
+
+    @staticmethod
+    def _compact_external_task_snapshot(raw: Dict[str, Any]) -> Dict[str, Any]:
+        """Build a <= 2 KB snapshot retaining all new status fields and legacy UI polling fields."""
+        chunk_ids = list(raw.get("chunk_ids") or [])
+        completed = list(raw.get("completed") or [])
+        failed_raw = dict(raw.get("failed") or {})
+        running_chunks = list(raw.get("running_chunks") or [])
+        abnormal_ids = list(raw.get("abnormal_chunk_ids") or [])
+
+        snap: Dict[str, Any] = {
+            "task_id": str(raw.get("task_id") or ""),
+            "project_id": str(raw.get("project_id") or ""),
+            "api_profile_id": str(raw.get("api_profile_id") or ""),
+            "lead_api_id": str(raw.get("lead_api_id") or ""),
+            "execution_mode": str(raw.get("execution_mode") or "concurrent"),
+            "concurrency": int(raw.get("concurrency") or 1),
+            "scope": str(raw.get("scope") or "pending"),
+            "status": str(raw.get("status") or ""),
+            "phase": str(raw.get("phase") or ""),
+            "total": int(raw.get("total", len(chunk_ids))),
+            "completed_count": len(completed),
+            "failed_count": len(failed_raw),
+            "in_flight_count": len(running_chunks),
+            "running_chunks": running_chunks[:16],
+            "exemplar_chunk_id": str(raw.get("exemplar_chunk_id") or ""),
+            "abnormal_chunk_ids": abnormal_ids,
+            "exported_path": str(raw.get("exported_path") or ""),
+            "last_error": str(raw.get("last_error") or "")[:160],
+            "started_at": raw.get("started_at"),
+            "finished_at": raw.get("finished_at"),
+            # Legacy UI compatibility fields (ui/translator_app.html startPollingExternalTask)
+            "chunk_ids": chunk_ids,
+            "completed": completed,
+            "failed": {str(k): str(v)[:60] for k, v in failed_raw.items()},
+        }
+
+        def _byte_len(obj: Dict[str, Any]) -> int:
+            return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+        if _byte_len(snap) <= MAX_EXT_TASK_STATUS_BYTES:
+            return snap
+
+        # Progressive trimming to guarantee strictly <= 2048 UTF-8 bytes
+        snap["failed"] = {str(k): "" for k in list(failed_raw.keys())[:20]}
+        snap["abnormal_chunk_ids"] = abnormal_ids[:30]
+        if _byte_len(snap) <= MAX_EXT_TASK_STATUS_BYTES:
+            return snap
+
+        for cap in (40, 20, 10, 5, 0):
+            snap["chunk_ids"] = chunk_ids[:cap]
+            snap["completed"] = completed[:cap]
+            snap["failed"] = {str(k): "" for k in list(failed_raw.keys())[:cap]}
+            snap["abnormal_chunk_ids"] = abnormal_ids[:cap]
+            snap["running_chunks"] = running_chunks[: min(cap, 8)]
+            if _byte_len(snap) <= MAX_EXT_TASK_STATUS_BYTES:
+                return snap
+
+        snap["last_error"] = snap["last_error"][:60]
+        if _byte_len(snap) > MAX_EXT_TASK_STATUS_BYTES:
+            snap["exported_path"] = snap["exported_path"][-120:]
+        return snap
+
     def get_external_task_status(self, task_id: str) -> Dict[str, Any]:
+        """Thread-safe deep-copied <= 2 KB status snapshot for external translation polling."""
         with self._lock:
             if task_id not in self._bg_tasks:
                 raise KeyError(f"Background task not found: {task_id}")
-            return dict(self._bg_tasks[task_id])
+            raw_copy = copy.deepcopy(self._bg_tasks[task_id])
+        return self._compact_external_task_snapshot(raw_copy)
 
     def wait_external_task(self, task_id: str, timeout: float = 30.0) -> Dict[str, Any]:
         """Helper mainly for tests / graceful shutdown to await a background thread."""
-        t = self._bg_threads.get(task_id)
+        with self._lock:
+            t = self._bg_threads.get(task_id)
         if t is not None:
             t.join(timeout=timeout)
         return self.get_external_task_status(task_id)

@@ -32,6 +32,8 @@ from translator_engine import (  # noqa: E402
     MAX_PAYLOAD_BYTES,
     TranslatorEngine,
     enforce_payload_limit,
+    merge_glossary,
+    parse_glossary,
 )
 
 APP_URI = "ui://translate-helper/app.html"
@@ -257,13 +259,13 @@ class TranslateMCPServer:
             },
             {
                 "name": "app_projects",
-                "description": "Manage work-level project archives and glossaries (list/get/save/delete/import_glossary/save_glossary).",
+                "description": "Manage work-level project archives and glossaries (list/get/save/delete/import_glossary/parse_glossary/save_glossary).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["list", "get", "save", "delete", "import_glossary", "save_glossary"],
+                            "enum": ["list", "get", "save", "delete", "import_glossary", "parse_glossary", "save_glossary"],
                         },
                         "project_id": {"type": "string"},
                         "project": {"type": "object"},
@@ -291,7 +293,7 @@ class TranslateMCPServer:
             },
             {
                 "name": "app_jobs",
-                "description": "Manage active translation jobs, abnormal retry marking, external fallback, export/import, and job glossary sync.",
+                "description": "Manage active translation jobs, abnormal retry marking, external auto-translation flywheel, export/import, and job glossary sync.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -307,8 +309,15 @@ class TranslateMCPServer:
                                 "save_glossary",
                                 "mark_retry",
                                 "queue_retry",
+                                "ext_start_new",
                                 "ext_translate",
+                                "ext_cancel",
                                 "ext_task",
+                                "get_exemplar",
+                                "save_exemplar",
+                                "chunk_page",
+                                "chunk_detail",
+                                "save_chunk",
                                 "export",
                                 "import_fixes",
                                 "open_job_dir",
@@ -322,7 +331,32 @@ class TranslateMCPServer:
                         "mark_all_abnormal": {"type": "boolean"},
                         "split_half": {"type": "boolean"},
                         "harmless_hint": {"type": "boolean"},
+                        "api_id": {"type": "string"},
                         "api_profile_id": {"type": "string"},
+                        "lead_api_id": {"type": "string"},
+                        "execution_mode": {"type": "string", "enum": ["concurrent", "epoch"]},
+                        "concurrency": {"type": "integer"},
+                        "scope": {"type": "string", "enum": ["pending", "abnormal", "pilot_only", "custom"]},
+                        "use_exemplar": {"type": "boolean"},
+                        "epoch_max_chunks": {"type": "integer"},
+                        "epoch_max_chars": {"type": "integer"},
+                        "source_path": {"type": "string"},
+                        "guide_path": {"type": "string"},
+                        "guide_text": {"type": "string"},
+                        "style_guide_ids": {"type": "array", "items": {"type": "string"}},
+                        "work_project_id": {"type": "string"},
+                        "supplementary_guide": {"type": "string"},
+                        "glossary_path": {"type": "string"},
+                        "target_chars": {"type": "integer"},
+                        "max_chars": {"type": "integer"},
+                        "chunks_per_volume": {"type": "integer"},
+                        "source_lang": {"type": "string"},
+                        "target_lang": {"type": "string"},
+                        "chunk_id": {"type": "string"},
+                        "translated_text": {"type": "string"},
+                        "page": {"type": "integer"},
+                        "page_size": {"type": "integer"},
+                        "filter_mode": {"type": "string", "enum": ["all", "abnormal"]},
                         "task_id": {"type": "string"},
                         "output_path": {"type": "string"},
                         "include_anchors": {"type": "boolean"},
@@ -600,6 +634,20 @@ class TranslateMCPServer:
                 format_hint=str(args.get("format_hint") or "auto"),
             )
             return _tool_result({**res, "projects": self.engine.list_work_projects()})
+        if action == "parse_glossary":
+            incoming = parse_glossary(
+                str(args.get("raw_content") or ""),
+                format_hint=str(args.get("format_hint") or "auto"),
+            )
+            base_glossary = list(args.get("glossary") or [])
+            merged, added, updated = merge_glossary(base_glossary, incoming)
+            return _tool_result({
+                "parsed": len(incoming),
+                "added": added,
+                "updated": updated,
+                "total": len(merged),
+                "glossary": merged,
+            })
         if action == "save_glossary":
             res = self.engine.save_work_glossary(
                 work_id=str(args["project_id"]),
@@ -715,15 +763,86 @@ class TranslateMCPServer:
                 harmless_hint=bool(args.get("harmless_hint", False)),
             )
             return _tool_result(res)
+        if action == "ext_start_new":
+            res = self.engine.start_new_external_job(
+                source_path=args.get("source_path"),
+                project_id=args.get("project_id"),
+                guide_path=args.get("guide_path"),
+                guide_text=args.get("guide_text"),
+                style_guide_ids=args.get("style_guide_ids"),
+                work_project_id=args.get("work_project_id"),
+                supplementary_guide=args.get("supplementary_guide"),
+                glossary_path=args.get("glossary_path"),
+                target_chars=int(args.get("target_chars", 3000)),
+                max_chars=int(args.get("max_chars", 4200)),
+                chunks_per_volume=int(args.get("chunks_per_volume", 15)),
+                source_lang=str(args.get("source_lang") or "ja"),
+                target_lang=str(args.get("target_lang") or "zh-CN"),
+                api_id=args.get("api_id"),
+                api_profile_id=args.get("api_profile_id"),
+                lead_api_id=args.get("lead_api_id"),
+                execution_mode=str(args.get("execution_mode") or "concurrent"),
+                concurrency=int(args.get("concurrency", 3)),
+                scope=str(args.get("scope") or "pending"),
+                use_exemplar=args.get("use_exemplar"),
+                epoch_max_chunks=int(args.get("epoch_max_chunks", 8)),
+                epoch_max_chars=int(args.get("epoch_max_chars", 30000)),
+            )
+            return _tool_result(res)
         if action == "ext_translate":
+            eff_api = args.get("api_id") or args.get("api_profile_id")
             res = self.engine.start_external_translate(
                 project_id=str(args["project_id"]),
-                chunk_ids=args.get("chunk_ids") or [],
-                api_profile_id=args.get("api_profile_id"),
+                chunk_ids=args.get("chunk_ids"),
+                api_profile_id=eff_api,
+                execution_mode=str(args.get("execution_mode") or "concurrent"),
+                concurrency=int(args.get("concurrency", 3)),
+                scope=args.get("scope"),
+                lead_api_id=args.get("lead_api_id"),
+                use_exemplar=args.get("use_exemplar"),
+                epoch_max_chunks=int(args.get("epoch_max_chunks", 8)),
+                epoch_max_chars=int(args.get("epoch_max_chars", 30000)),
+            )
+            return _tool_result(res)
+        if action == "ext_cancel":
+            res = self.engine.cancel_external_task(
+                task_id=args.get("task_id"),
+                project_id=args.get("project_id"),
             )
             return _tool_result(res)
         if action == "ext_task":
             return _tool_result(self.engine.get_external_task_status(str(args["task_id"])))
+        if action == "get_exemplar":
+            res = self.engine.get_exemplar_preview(str(args["project_id"]))
+            return _tool_result(res)
+        if action == "save_exemplar":
+            res = self.engine.save_exemplar_translation(
+                project_id=str(args["project_id"]),
+                translated_text=str(args.get("translated_text") or ""),
+                chunk_id=args.get("chunk_id"),
+            )
+            return _tool_result(res)
+        if action == "chunk_page":
+            res = self.engine.get_chunk_page(
+                project_id=str(args["project_id"]),
+                page=int(args.get("page", 1)),
+                page_size=int(args.get("page_size", 100)),
+                filter_mode=str(args.get("filter_mode") or "all"),
+            )
+            return _tool_result(res)
+        if action == "chunk_detail":
+            res = self.engine.get_chunk_detail(
+                project_id=str(args["project_id"]),
+                chunk_id=str(args["chunk_id"]),
+            )
+            return _tool_result(res)
+        if action == "save_chunk":
+            res = self.engine.save_chunk_translation(
+                project_id=str(args["project_id"]),
+                chunk_id=str(args["chunk_id"]),
+                translated_text=str(args.get("translated_text") or ""),
+            )
+            return _tool_result(res)
         if action == "export":
             project_id = str(args["project_id"])
             out_path = args.get("output_path")

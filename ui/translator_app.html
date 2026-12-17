@@ -427,6 +427,10 @@ input:focus, select:focus, textarea:focus {
   transition: opacity 0.14s ease, transform 0.14s ease;
   z-index: 90;
 }
+.help-tip.help-tip-right::after {
+  left: auto;
+  right: 0;
+}
 .help-tip:hover::after,
 .help-tip:focus-visible::after {
   opacity: 1;
@@ -857,6 +861,10 @@ details.card[open] summary { margin-bottom: 8px; }
 }
 .seg-btn {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
@@ -1011,9 +1019,19 @@ details.card[open] summary { margin-bottom: 8px; }
   border-color: #F59E0B !important;
   color: #F59E0B !important;
 }
-/* Chunk Progress Matrix */
-.matrix-section {
+/* Chunk Progress Matrix & Split Flywheel Layout */
+.matrix-split-shell {
   margin-bottom: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.matrix-split-shell.split-wide {
+  flex-direction: row;
+  align-items: stretch;
+}
+.matrix-left-pane,
+.flywheel-right-pane {
   padding: 8px;
   border-radius: var(--radius-sm);
   background: var(--bg-primary);
@@ -1021,13 +1039,157 @@ details.card[open] summary { margin-bottom: 8px; }
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
-.matrix-toolbar {
+.matrix-left-pane {
+  flex: 1 1 auto;
+}
+.matrix-split-shell.split-wide .matrix-left-pane {
+  flex: 1 1 520px;
+  min-width: 520px;
+}
+.matrix-split-shell.split-wide .flywheel-right-pane {
+  flex: 1 1 340px;
+  min-width: 300px;
+}
+.matrix-pane-head,
+.flywheel-pane-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   flex-wrap: wrap;
+}
+.flywheel-pane-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.flywheel-terms-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.flywheel-terms-actions.is-empty {
+  opacity: 0.6;
+}
+.flywheel-lanes-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 215px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.flywheel-lane-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: var(--radius-xs, 4px);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-secondary);
+}
+.flywheel-lane-meta {
+  width: 82px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1.25;
+}
+.flywheel-lane-name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.flywheel-lane-stat {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.flywheel-rounds-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.flywheel-round-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+.fw-round-cell {
+  min-width: 22px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: none;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 18px;
+  text-align: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.1s ease, filter 0.12s ease;
+}
+.fw-round-cell:hover {
+  transform: scale(1.1);
+  filter: brightness(1.06);
+}
+.fw-gap5 {
+  margin-right: 6px;
+}
+.fw-summarized {
+  background: #10B981;
+  color: #FFFFFF;
+}
+.fw-summarizing {
+  background: #F59E0B;
+  color: #FFFFFF;
+  animation: matrixPulse 1.3s ease-in-out infinite;
+}
+.fw-active,
+.fw-tail_no_reset {
+  background: #9CA3AF;
+  color: #FFFFFF;
+}
+.fw-failed {
+  background: #EF4444;
+  color: #FFFFFF;
+}
+.epoch-summary-box {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+.epoch-terms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.epoch-term-item {
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
 }
 .matrix-legend {
   display: flex;
@@ -1049,12 +1211,6 @@ details.card[open] summary { margin-bottom: 8px; }
   display: inline-block;
   flex-shrink: 0;
 }
-.matrix-controls {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
 .filter-pill {
   padding: 2px 8px;
   border-radius: 999px;
@@ -1070,9 +1226,10 @@ details.card[open] summary { margin-bottom: 8px; }
   color: #EF4444;
   font-weight: 600;
 }
-.matrix-pager {
-  display: inline-flex;
+.matrix-pager-bar {
+  display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 4px;
   font-size: 11px;
 }
@@ -1270,18 +1427,24 @@ details.card[open] summary { margin-bottom: 8px; }
                 </span>
               </label>
               <select id="extLeadApiSelect">
-                <option value="">不使用（单模型直翻）</option>
+                <option value="">不使用（自动由主力节点打样）</option>
               </select>
-              <div id="extLeadApiHint" class="ext-inline-hint" style="display:none;">
-                仅用于开局精翻 1 片标杆及重翻 suspect 异常片，H 场景拒翻仍留主力节点。
+              <div id="extLeadApiHint" class="ext-inline-hint" style="display:block;">
+                未选领航节点时，开局将自动路由至主力节点选样并打样 1 片标杆。
               </div>
             </div>
 
             <div class="field">
               <label><span>执行策略</span></label>
               <div id="extExecModeSeg" class="seg-control" role="tablist" aria-label="外部 API 执行策略">
-                <button type="button" class="seg-btn active" data-exec-mode="concurrent" role="tab">并发速翻</button>
-                <button type="button" class="seg-btn" data-exec-mode="epoch" role="tab">单线程缓存精翻 (Epoch)</button>
+                <button type="button" class="seg-btn active" data-exec-mode="epoch" role="tab">
+                  <span>缓存精翻 (Epoch)</span>
+                  <span class="help-tip" tabindex="0" data-tip="按顺序累积多轮上下文推进，兼顾剧情连贯度与最高缓存命中率。单路每满 8 片或 3 万字自动提炼滚动状态卡与新词再重置历史，始终保留静态前缀与最后 1 片衔接。" title="按顺序累积多轮上下文推进，兼顾剧情连贯度与最高缓存命中率。单路每满 8 片或 3 万字自动提炼滚动状态卡与新词再重置历史，始终保留静态前缀与最后 1 片衔接。" aria-label="缓存精翻说明">?</span>
+                </button>
+                <button type="button" class="seg-btn" data-exec-mode="concurrent" role="tab">
+                  <span>并发速翻</span>
+                  <span class="help-tip help-tip-right" tabindex="0" data-tip="多线程同时翻译各切片，共享静态前缀缓存。速度最快，适合赶进度或零碎日常文本；相邻切片仅通过尾句衔接。" title="多线程同时翻译各切片，共享静态前缀缓存。速度最快，适合赶进度或零碎日常文本；相邻切片仅通过尾句衔接。" aria-label="并发速翻说明">?</span>
+                </button>
               </div>
             </div>
 
@@ -1291,6 +1454,25 @@ details.card[open] summary { margin-bottom: 8px; }
                 <span id="extConcurrencyValue" class="badge badge-done">3 并发</span>
               </label>
               <input type="range" id="extConcurrencyRange" min="1" max="5" step="1" value="3" />
+            </div>
+
+            <div class="row-between" id="extEpochMultiLaneRow" style="display:none;gap:8px;min-height:28px;">
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-primary);cursor:pointer;margin:0;">
+                <input type="checkbox" id="chkExtEpochMultiLane" style="width:auto;margin:0;" />
+                <span>开启多飞轮并行</span>
+                <span class="help-tip" tabindex="0" data-tip="长篇文本自动拆分为多段连续区间并行推进，共用同一标杆片与静态前缀。每满 8 片自动解锁 1 路（不足 16 片时自动退回单飞轮），兼顾速度与连贯度。" title="长篇文本自动拆分为多段连续区间并行推进，共用同一标杆片与静态前缀。每满 8 片自动解锁 1 路（不足 16 片时自动退回单飞轮），兼顾速度与连贯度。" aria-label="开启多飞轮并行说明">?</span>
+              </label>
+              <div id="extEpochMaxLanesWrap" style="display:none;align-items:center;gap:5px;">
+                <span class="label-title-wrap" style="font-size:11px;color:var(--text-secondary);">
+                  <span>飞轮上限</span>
+                  <span class="help-tip help-tip-right" tabindex="0" data-tip="限制系统自动拆分的最大并行飞轮数（推荐 2–3 路）。路数过高易被服务商负载均衡分散到不同计算节点，反而拉低缓存命中率。" title="限制系统自动拆分的最大并行飞轮数（推荐 2–3 路）。路数过高易被服务商负载均衡分散到不同计算节点，反而拉低缓存命中率。" aria-label="飞轮上限说明">?</span>
+                </span>
+                <select id="extEpochMaxLanesSelect" style="width:auto;min-width:68px;padding:3px 6px;font-size:11px;">
+                  <option value="2">2 路</option>
+                  <option value="3" selected>3 路</option>
+                  <option value="4">4 路</option>
+                </select>
+              </div>
             </div>
 
             <details style="font-size:11px;">
@@ -1388,26 +1570,46 @@ details.card[open] summary { margin-bottom: 8px; }
           </div>
         </div>
 
-        <div id="chunkMatrixSection" class="matrix-section" style="display:none;">
-          <div class="matrix-toolbar">
-            <div id="matrixLegend" class="matrix-legend">
-              <span class="matrix-legend-item"><span class="legend-dot mc-pending"></span>待翻 <strong id="cntPending">0</strong></span>
-              <span class="matrix-legend-item"><span class="legend-dot mc-running"></span>翻译中 <strong id="cntRunning">0</strong></span>
-              <span class="matrix-legend-item"><span class="legend-dot mc-done"></span>已完成 <strong id="cntDone">0</strong></span>
-              <span class="matrix-legend-item"><span class="legend-dot mc-exemplar"></span>标杆 <strong id="cntExemplar">0</strong></span>
-              <span class="matrix-legend-item"><span class="legend-dot mc-abnormal"></span>异常 <strong id="cntAbnormal">0</strong></span>
-            </div>
-            <div class="matrix-controls">
-              <button type="button" id="btnMatrixAbnormalFilter" class="filter-pill">仅看异常 (0)</button>
-              <div id="matrixPager" class="matrix-pager" style="display:none;">
-                <button type="button" id="btnMatrixPrev" class="btn btn-xs" title="上一页">&lt;</button>
-                <span id="matrixRangeLabel" class="mono muted">#1–#100</span>
-                <button type="button" id="btnMatrixNext" class="btn btn-xs" title="下一页">&gt;</button>
-                <select id="matrixPageSelect" class="inline-sel" style="width:auto;min-width:56px;padding:1px 4px;font-size:11px;" title="跳转页码"></select>
+        <div id="chunkMatrixSection" class="matrix-split-shell" style="display:none;">
+          <!-- Left Pane: Translation Matrix (isolated pagination & ResizeObserver) -->
+          <div id="matrixLeftPane" class="matrix-left-pane">
+            <div class="matrix-pane-head">
+              <div id="matrixLegend" class="matrix-legend">
+                <span class="matrix-legend-item"><span class="legend-dot mc-pending"></span>待翻 <strong id="cntPending">0</strong></span>
+                <span class="matrix-legend-item"><span class="legend-dot mc-running"></span>翻译中 <strong id="cntRunning">0</strong></span>
+                <span class="matrix-legend-item"><span class="legend-dot mc-done"></span>已完成 <strong id="cntDone">0</strong></span>
+                <span class="matrix-legend-item"><span class="legend-dot mc-exemplar"></span>标杆 <strong id="cntExemplar">0</strong></span>
+                <span class="matrix-legend-item"><span class="legend-dot mc-abnormal"></span>异常 <strong id="cntAbnormal">0</strong></span>
               </div>
+              <button type="button" id="btnMatrixAbnormalFilter" class="filter-pill">仅看异常 (0)</button>
+            </div>
+            <div id="chunkMatrixGrid" class="matrix-rows"></div>
+            <div id="matrixPager" class="matrix-pager-bar" style="display:none;">
+              <button type="button" id="btnMatrixPrev" class="btn btn-xs" title="上一页">&lt;</button>
+              <span id="matrixRangeLabel" class="mono muted">#1–#100</span>
+              <button type="button" id="btnMatrixNext" class="btn btn-xs" title="下一页">&gt;</button>
+              <select id="matrixPageSelect" class="inline-sel" style="width:auto;min-width:56px;padding:1px 4px;font-size:11px;" title="跳转页码"></select>
             </div>
           </div>
-          <div id="chunkMatrixGrid" class="matrix-rows"></div>
+
+          <!-- Right Pane: Epoch Flywheel Progress & Discovered Terms -->
+          <div id="flywheelRightPane" class="flywheel-right-pane" style="display:none;">
+            <div class="flywheel-pane-head">
+              <span class="flywheel-pane-title">飞轮进度</span>
+              <div id="flywheelTermsActions" class="flywheel-terms-actions is-empty">
+                <span id="flywheelTermsBadge" class="badge">新词与梗 (0)</span>
+                <button type="button" id="btnCopyDiscoveredTerms" class="btn btn-xs" disabled>复制</button>
+                <button type="button" id="btnExportDiscoveredTerms" class="btn btn-xs" disabled>导出 TXT</button>
+              </div>
+            </div>
+            <div id="flywheelLegend" class="matrix-legend">
+              <span class="matrix-legend-item"><span class="legend-dot fw-active"></span>进行中 <strong id="cntFwActive">0</strong></span>
+              <span class="matrix-legend-item"><span class="legend-dot fw-summarizing"></span>总结中 <strong id="cntFwSummarizing">0</strong></span>
+              <span class="matrix-legend-item"><span class="legend-dot fw-summarized"></span>已总结 <strong id="cntFwSummarized">0</strong></span>
+              <span class="matrix-legend-item"><span class="legend-dot fw-failed"></span>失败降级 <strong id="cntFwFailed">0</strong></span>
+            </div>
+            <div id="flywheelLanesBody" class="flywheel-lanes-body"></div>
+          </div>
         </div>
 
         <div id="abnormalToolbar" class="row-between" style="margin-bottom:8px;display:none;">
@@ -1823,6 +2025,35 @@ details.card[open] summary { margin-bottom: 8px; }
   </div>
 </div>
 
+<!-- ===================================================================== -->
+<!-- Epoch Flywheel Round Summary Modal Overlay                            -->
+<!-- ===================================================================== -->
+<div id="epochSummaryOverlay" class="overlay" role="dialog" aria-modal="true">
+  <div class="modal-panel">
+    <div class="modal-header">
+      <button type="button" class="btn btn-sm overlay-close" data-overlay="epochSummaryOverlay">← 关闭</button>
+      <div id="epochModalTitle" class="modal-title">飞轮轮次总结</div>
+      <span style="width:48px;"></span>
+    </div>
+    <div class="modal-body stack">
+      <div id="epochModalMeta" class="chunk-modal-meta"></div>
+      <div id="epochModalNotice" class="muted" style="font-size:11.5px;display:none;"></div>
+      <div class="field">
+        <label id="epochModalSummaryLabel">翻译状态卡（&lt;story_state&gt;）</label>
+        <pre id="epochModalSummaryText" class="epoch-summary-box"></pre>
+      </div>
+      <div class="field">
+        <label id="epochModalTermsLabel">本轮提取新词与梗</label>
+        <div id="epochModalTermsList" class="epoch-terms-list"></div>
+      </div>
+    </div>
+    <div class="modal-footer" style="justify-content:space-between;gap:6px;">
+      <button type="button" id="btnEpochCopySummary" class="btn btn-sm">复制本轮总结</button>
+      <button type="button" class="btn btn-sm btn-primary overlay-close" data-overlay="epochSummaryOverlay">关闭</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (function () {
   "use strict";
@@ -1977,8 +2208,10 @@ details.card[open] summary { margin-bottom: 8px; }
     launchCollapsed: false,
     launchUserToggled: false,
     launchMode: "agent",       // "agent" | "external"
-    extExecMode: "concurrent", // "concurrent" | "epoch"
+    extExecMode: "epoch",      // "epoch" | "concurrent"
     extConcurrency: 3,
+    extEpochMultiLane: false,
+    extEpochMaxLanes: 3,
     extMainApiId: "",
     extLeadApiId: "",
     activeExtTaskId: "",
@@ -1990,6 +2223,10 @@ details.card[open] summary { margin-bottom: 8px; }
     matrixFilter: "all",
     matrixUserPaged: false,
     matrixData: null,
+    flywheelData: null,
+    discoveredTermsCount: 0,
+    lastFlywheelSig: "",
+    epochModalCopyText: "",
     chunkModalCid: "",
     chunkModalData: null,
     editingProjectGlossary: [],
@@ -2046,6 +2283,18 @@ details.card[open] summary { margin-bottom: 8px; }
     if ($("extConcurrencyRow")) {
       $("extConcurrencyRow").style.display = isEpoch ? "none" : "flex";
     }
+    if ($("extEpochMultiLaneRow")) {
+      $("extEpochMultiLaneRow").style.display = isEpoch ? "flex" : "none";
+    }
+    if ($("chkExtEpochMultiLane")) {
+      $("chkExtEpochMultiLane").checked = !!state.extEpochMultiLane;
+    }
+    if ($("extEpochMaxLanesWrap")) {
+      $("extEpochMaxLanesWrap").style.display = (isEpoch && state.extEpochMultiLane) ? "inline-flex" : "none";
+    }
+    if ($("extEpochMaxLanesSelect")) {
+      $("extEpochMaxLanesSelect").value = String(state.extEpochMaxLanes);
+    }
     if ($("extConcurrencyRange")) {
       $("extConcurrencyRange").value = String(state.extConcurrency);
     }
@@ -2062,11 +2311,15 @@ details.card[open] summary { margin-bottom: 8px; }
     const leadApiId = (leadSel && leadSel.value) || state.extLeadApiId || "";
     const execMode = state.extExecMode === "epoch" ? "epoch" : "concurrent";
     const concurrency = execMode === "epoch" ? 1 : Math.max(1, Math.min(5, Number(state.extConcurrency) || 3));
+    const epochMaxLanes = execMode === "epoch"
+      ? (state.extEpochMultiLane ? Math.max(2, Math.min(4, Number(state.extEpochMaxLanes) || 3)) : 1)
+      : 1;
     return {
       api_id: apiId,
       lead_api_id: leadApiId,
       execution_mode: execMode,
-      concurrency: concurrency
+      concurrency: concurrency,
+      epoch_max_lanes: epochMaxLanes
     };
   }
 
@@ -2105,7 +2358,7 @@ details.card[open] summary { margin-bottom: 8px; }
   }
 
   function closeTopOverlay() {
-    const ids = ["chunkDetailOverlay", "copyFallbackOverlay", "apiOverlay", "projectOverlay", "guideOverlay"];
+    const ids = ["epochSummaryOverlay", "chunkDetailOverlay", "copyFallbackOverlay", "apiOverlay", "projectOverlay", "guideOverlay"];
     for (let i = 0; i < ids.length; i++) {
       const el = $(ids[i]);
       if (el && el.classList.contains("open")) {
@@ -2390,10 +2643,15 @@ details.card[open] summary { margin-bottom: 8px; }
     }
   }
 
-  async function loadChunkPage(pageOverride) {
+  async function loadChunkPage(pageOverride, options) {
+    const opts = options || {};
     if (!state.currentJobId) {
       state.matrixData = null;
+      state.flywheelData = null;
+      state.discoveredTermsCount = 0;
+      state.lastFlywheelSig = "";
       renderChunkMatrix();
+      renderFlywheelPane(true);
       return;
     }
     const reqPage = typeof pageOverride === "number" ? pageOverride : state.matrixPage;
@@ -2419,6 +2677,11 @@ details.card[open] summary { margin-bottom: 8px; }
         }
       }
       renderChunkMatrix();
+      if (!opts.matrixOnly) {
+        state.flywheelData = (data && data.flywheel) ? data.flywheel : null;
+        state.discoveredTermsCount = Number((data && data.discovered_terms_count) || 0);
+        renderFlywheelPane(false);
+      }
       renderMasterControlBar();
       refreshChunkModalBusyState();
     } catch (err) {
@@ -2430,8 +2693,12 @@ details.card[open] summary { margin-bottom: 8px; }
     if (!state.currentJobId) {
       state.jobDetail = null;
       state.matrixData = null;
+      state.flywheelData = null;
+      state.discoveredTermsCount = 0;
+      state.lastFlywheelSig = "";
       renderAbnormalSection();
       renderChunkMatrix();
+      renderFlywheelPane(true);
       return;
     }
     const detail = await callTool("app_jobs", { action: "detail", project_id: state.currentJobId });
@@ -2624,14 +2891,19 @@ details.card[open] summary { margin-bottom: 8px; }
     state.currentJobId = "";
     state.jobDetail = null;
     state.matrixData = null;
+    state.flywheelData = null;
+    state.discoveredTermsCount = 0;
+    state.lastFlywheelSig = "";
     state.matrixPage = 1;
     state.matrixFilter = "all";
     state.matrixUserPaged = false;
     if ($("jobSelect")) $("jobSelect").value = "";
     if ($("chunkMatrixGrid")) $("chunkMatrixGrid").innerHTML = "";
+    if ($("flywheelLanesBody")) $("flywheelLanesBody").innerHTML = "";
     closeExemplarPanel();
     renderAbnormalSection();
     renderChunkMatrix();
+    renderFlywheelPane(true);
   }
 
   function renderMasterControlBar() {
@@ -2749,8 +3021,317 @@ details.card[open] summary { margin-bottom: 8px; }
     return map[item.status] || item.status || "未知";
   }
 
+  function syncMatrixSplitLayout() {
+    const shell = $("chunkMatrixSection");
+    const rightPane = $("flywheelRightPane");
+    if (!shell) return;
+    const rightVisible = !!(rightPane && rightPane.style.display !== "none");
+    const shellWidth = shell.clientWidth || 0;
+    shell.classList.toggle("split-wide", rightVisible && shellWidth >= 920);
+  }
+
+  function formatEpochTriggerLabel(round, fw) {
+    const st = String((round && round.status) || "active");
+    const tr = String((round && round.trigger_reason) || "none");
+    if (st === "summarizing") return "总结中";
+    if (st === "failed") return "异常已降级";
+    if (st === "tail_no_reset") return "末轮未重置";
+    if (st === "active") return "进行中";
+    if (tr === "max_chunks") {
+      const n = Number((fw && fw.epoch_max_chunks) || 8);
+      return "满 " + n + " 片重置";
+    }
+    if (tr === "max_chars") {
+      const chars = Number((fw && fw.epoch_max_chars) || 30000);
+      if (chars % 10000 === 0) return "满 " + (chars / 10000) + " 万字重置";
+      return "满 " + chars + " 字重置";
+    }
+    return "已总结";
+  }
+
+  function formatEpochStatusLabel(status) {
+    const map = {
+      summarized: "已总结",
+      summarizing: "总结中",
+      active: "进行中",
+      tail_no_reset: "末轮未重置",
+      failed: "异常已降级"
+    };
+    return map[status] || status || "未知";
+  }
+
+  function renderFlywheelPane(forceRender) {
+    const rightPane = $("flywheelRightPane");
+    const body = $("flywheelLanesBody");
+    if (!rightPane || !body) return;
+
+    const fw = state.flywheelData;
+    const activeTask = state.matrixData && state.matrixData.active_task;
+    const isRunningConcurrent = !!(
+      activeTask &&
+      (activeTask.status === "running" || activeTask.status === "pausing") &&
+      activeTask.execution_mode === "concurrent"
+    );
+    const hasLanes = !!(state.currentJobId && fw && Array.isArray(fw.lanes) && fw.lanes.length > 0 && !isRunningConcurrent);
+
+    if (!hasLanes) {
+      rightPane.style.display = "none";
+      if (forceRender) body.innerHTML = "";
+      if ($("cntFwActive")) $("cntFwActive").textContent = "0";
+      if ($("cntFwSummarizing")) $("cntFwSummarizing").textContent = "0";
+      if ($("cntFwSummarized")) $("cntFwSummarized").textContent = "0";
+      if ($("cntFwFailed")) $("cntFwFailed").textContent = "0";
+      state.lastFlywheelSig = "";
+      syncMatrixSplitLayout();
+      return;
+    }
+
+    rightPane.style.display = "flex";
+    syncMatrixSplitLayout();
+
+    const termsCount = Math.max(0, Number(state.discoveredTermsCount || 0));
+    const sig = JSON.stringify({
+      job: state.currentJobId,
+      termsCount: termsCount,
+      fw: fw
+    });
+    if (!forceRender && sig === state.lastFlywheelSig) {
+      return;
+    }
+    state.lastFlywheelSig = sig;
+
+    const badge = $("flywheelTermsBadge");
+    const actionsWrap = $("flywheelTermsActions");
+    const btnCopy = $("btnCopyDiscoveredTerms");
+    const btnExport = $("btnExportDiscoveredTerms");
+    if (badge) badge.textContent = "新词与梗 (" + termsCount + ")";
+    if (actionsWrap) actionsWrap.classList.toggle("is-empty", termsCount === 0);
+    if (btnCopy) btnCopy.disabled = termsCount === 0;
+    if (btnExport) btnExport.disabled = termsCount === 0;
+
+    let fwCntActive = 0;
+    let fwCntSummarizing = 0;
+    let fwCntSummarized = 0;
+    let fwCntFailed = 0;
+
+    let html = "";
+    for (let li = 0; li < fw.lanes.length; li++) {
+      const ln = fw.lanes[li] || {};
+      const laneIdx = typeof ln.lane_index === "number" ? ln.lane_index : li;
+      const doneN = Number(ln.done_chunks || 0);
+      const totalN = Number(ln.total_chunks || 0);
+      const pct = totalN > 0 ? Math.min(100, Math.round((doneN * 100) / totalN)) : 0;
+      const rounds = Array.isArray(ln.rounds) ? ln.rounds : [];
+      for (let k = 0; k < rounds.length; k++) {
+        const rst = String((rounds[k] && rounds[k].status) || "active");
+        if (rst === "summarized") fwCntSummarized++;
+        else if (rst === "summarizing") fwCntSummarizing++;
+        else if (rst === "failed") fwCntFailed++;
+        else fwCntActive++;
+      }
+
+      html +=
+        '<div class="flywheel-lane-row">' +
+          '<div class="flywheel-lane-meta">' +
+            '<span class="flywheel-lane-name">飞轮 ' + (laneIdx + 1) + "</span>" +
+            '<span class="flywheel-lane-stat">' + pct + "% · " + doneN + "/" + totalN + "</span>" +
+          "</div>" +
+          '<div class="flywheel-rounds-wrap">';
+
+      if (!rounds.length) {
+        html += '<span class="muted" style="font-size:11px;line-height:18px;">等待首轮推进…</span>';
+      } else {
+        for (let ri = 0; ri < rounds.length; ri += 10) {
+          const rowSlice = rounds.slice(ri, ri + 10);
+          html += '<div class="flywheel-round-row">';
+          for (let ci = 0; ci < rowSlice.length; ci++) {
+            const rd = rowSlice[ci] || {};
+            const rNo = Number(rd.round || (ri + ci + 1));
+            const st = String(rd.status || "active");
+            const stCls =
+              st === "summarized" ? "fw-summarized"
+                : st === "summarizing" ? "fw-summarizing"
+                  : st === "failed" ? "fw-failed"
+                    : "fw-" + (st === "tail_no_reset" ? "tail_no_reset" : "active");
+            const gapCls = (ci + 1) % 5 === 0 && ci < rowSlice.length - 1 ? " fw-gap5" : "";
+            const rangeTxt = rd.start_chunk && rd.end_chunk ? ("#" + rd.start_chunk + "–#" + rd.end_chunk) : "";
+            const tip = [
+              "飞轮 " + (laneIdx + 1) + " · 第 " + rNo + " 轮",
+              rangeTxt,
+              (rd.chunk_count || 0) + " 片",
+              formatEpochTriggerLabel(rd, fw)
+            ].filter(Boolean).join(" · ");
+
+            html +=
+              '<button type="button" class="fw-round-cell ' +
+              stCls +
+              gapCls +
+              '" data-lane="' +
+              laneIdx +
+              '" data-round="' +
+              rNo +
+              '" title="' +
+              escapeHtml(tip) +
+              '" aria-label="' +
+              escapeHtml(tip) +
+              '">' +
+              escapeHtml(String(rNo)) +
+              "</button>";
+          }
+          html += "</div>";
+        }
+      }
+
+      html += "</div></div>";
+    }
+    if ($("cntFwActive")) $("cntFwActive").textContent = String(fwCntActive);
+    if ($("cntFwSummarizing")) $("cntFwSummarizing").textContent = String(fwCntSummarizing);
+    if ($("cntFwSummarized")) $("cntFwSummarized").textContent = String(fwCntSummarized);
+    if ($("cntFwFailed")) $("cntFwFailed").textContent = String(fwCntFailed);
+    body.innerHTML = html;
+  }
+
+  function openEpochSummaryModal(laneIndex, roundNum) {
+    const fw = state.flywheelData;
+    if (!fw || !Array.isArray(fw.lanes)) return;
+    let targetLane = null;
+    for (let i = 0; i < fw.lanes.length; i++) {
+      if (Number(fw.lanes[i].lane_index) === Number(laneIndex)) {
+        targetLane = fw.lanes[i];
+        break;
+      }
+    }
+    if (!targetLane || !Array.isArray(targetLane.rounds)) return;
+    let targetRound = null;
+    for (let j = 0; j < targetLane.rounds.length; j++) {
+      if (Number(targetLane.rounds[j].round) === Number(roundNum)) {
+        targetRound = targetLane.rounds[j];
+        break;
+      }
+    }
+    if (!targetRound) return;
+
+    const laneNo = Number(targetLane.lane_index || 0) + 1;
+    const rNo = Number(targetRound.round || 1);
+    const startC = Number(targetRound.start_chunk || 0);
+    const endC = Number(targetRound.end_chunk || 0);
+    const cntC = Number(targetRound.chunk_count || 0);
+    const rangeStr = startC > 0 && endC > 0 ? ("#" + startC + "–#" + endC + " · " + cntC + " 片") : (cntC + " 片");
+
+    if ($("epochModalTitle")) {
+      $("epochModalTitle").textContent = "飞轮 " + laneNo + " · 第 " + rNo + " 轮（" + rangeStr + "）";
+    }
+
+    const st = String(targetRound.status || "active");
+    const triggerLabel = formatEpochTriggerLabel(targetRound, fw);
+    const statusLabel = formatEpochStatusLabel(st);
+    const badgeCls =
+      st === "summarized" ? "badge-done"
+        : st === "summarizing" ? "badge-suspect"
+          : st === "failed" ? "badge-refused"
+            : "";
+
+    const metaHtml = [];
+    metaHtml.push('<span class="badge ' + badgeCls + '">' + escapeHtml(statusLabel) + "</span>");
+    if (triggerLabel !== statusLabel) {
+      metaHtml.push('<span class="badge">' + escapeHtml(triggerLabel) + "</span>");
+    }
+    if ($("epochModalMeta")) $("epochModalMeta").innerHTML = metaHtml.join("");
+
+    const noticeEl = $("epochModalNotice");
+    const summaryLabelEl = $("epochModalSummaryLabel");
+    const summaryBoxEl = $("epochModalSummaryText");
+    const ownSummary = String(targetRound.summary || "").trim();
+    const inheritedSummary = String(targetRound.inherited_summary || "").trim();
+    const errText = String(targetRound.error || "").trim();
+
+    let displaySummary = "";
+    if (ownSummary) {
+      if (noticeEl) noticeEl.style.display = "none";
+      if (summaryLabelEl) summaryLabelEl.textContent = "翻译状态卡（<story_state>）";
+      displaySummary = ownSummary;
+    } else if (st === "failed") {
+      if (noticeEl) {
+        noticeEl.textContent = "本轮总结请求异常已自动降级（未中断翻译）" + (errText ? "：" + errText : "");
+        noticeEl.style.display = "block";
+      }
+      if (summaryLabelEl) summaryLabelEl.textContent = "沿用的上一轮状态卡";
+      displaySummary = inheritedSummary || "（无前序状态卡）";
+    } else {
+      if (noticeEl) {
+        noticeEl.textContent = st === "summarizing"
+          ? "正在生成本轮滚动状态卡，完成后自动刷新…"
+          : "本轮尚未触发重置，以下展示本轮继承的上一轮状态卡：";
+        noticeEl.style.display = "block";
+      }
+      if (summaryLabelEl) summaryLabelEl.textContent = "继承的上一轮状态卡";
+      displaySummary = inheritedSummary || "（本轮为首轮且尚未触发重置，暂无前序状态卡）";
+    }
+    if (summaryBoxEl) summaryBoxEl.textContent = displaySummary;
+    state.epochModalCopyText = ownSummary || inheritedSummary || "";
+
+    const termsListEl = $("epochModalTermsList");
+    const terms = Array.isArray(targetRound.terms) ? targetRound.terms : [];
+    if (termsListEl) {
+      if (!terms.length) {
+        termsListEl.innerHTML = '<div class="muted" style="font-size:11.5px;padding:4px 2px;">本轮无新增专词</div>';
+      } else {
+        termsListEl.innerHTML = terms.map(function (t) {
+          const line = escapeHtml(t.src || "") + " -> <strong>" + escapeHtml(t.dst || "") + "</strong>" +
+            (t.info ? '<span class="muted">（' + escapeHtml(t.info) + "）</span>" : "");
+          return '<div class="epoch-term-item">' + line + "</div>";
+        }).join("");
+      }
+    }
+
+    if ($("btnEpochCopySummary")) {
+      $("btnEpochCopySummary").disabled = !state.epochModalCopyText;
+    }
+    openOverlay("epochSummaryOverlay");
+  }
+
+  async function handleDiscoveredTermsAction(mode) {
+    if (!state.currentJobId) return;
+    try {
+      const res = await callTool("app_jobs", {
+        action: "export_terms",
+        project_id: state.currentJobId
+      });
+      const text = String((res && res.text) || "");
+      const count = Number((res && res.count) || 0);
+      const fileName = String((res && res.file_name) || "discovered_terms.txt");
+      const savedPath = String((res && res.path) || fileName);
+      if (mode === "copy") {
+        if (!count || !text.trim()) {
+          showToast("当前暂无可复制的新词与梗", "info");
+          return;
+        }
+        await copyTextWithFallback(text, "已复制 " + count + " 条新词与梗");
+      } else {
+        // Trigger browser .txt download (best-effort in sandboxed iframe) while backend already saved file
+        try {
+          if (typeof Blob === "function" && window.URL && typeof window.URL.createObjectURL === "function") {
+            const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = fileName;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(function () { window.URL.revokeObjectURL(url); }, 1000);
+          }
+        } catch (_) {}
+        showToast("已导出 " + count + " 条新词至 " + savedPath, "success");
+      }
+    } catch (err) {
+      showToast((mode === "copy" ? "复制新词失败: " : "导出新词失败: ") + err.message, "danger");
+    }
+  }
+
   function renderChunkMatrix() {
     const sec = $("chunkMatrixSection");
+    const leftPane = $("matrixLeftPane");
     const grid = $("chunkMatrixGrid");
     if (!sec || !grid) return;
 
@@ -2762,6 +3343,7 @@ details.card[open] summary { margin-bottom: 8px; }
     }
 
     sec.style.display = "flex";
+    syncMatrixSplitLayout();
     const counts = data.counts || {};
     if ($("cntPending")) $("cntPending").textContent = String(counts.pending || 0);
     if ($("cntRunning")) $("cntRunning").textContent = String(counts.running || 0);
@@ -2783,7 +3365,7 @@ details.card[open] summary { margin-bottom: 8px; }
     const filteredTotal = Number(data.filtered_total || 0);
     if (pager) {
       if (filteredTotal > pageSize && totalPages > 1) {
-        pager.style.display = "inline-flex";
+        pager.style.display = "flex";
         const startIdx = (curPage - 1) * pageSize + 1;
         const endIdx = Math.min(filteredTotal, curPage * pageSize);
         if ($("matrixRangeLabel")) {
@@ -2816,7 +3398,7 @@ details.card[open] summary { margin-bottom: 8px; }
       return;
     }
 
-    const containerWidth = sec.clientWidth || window.innerWidth || 400;
+    const containerWidth = (leftPane && leftPane.clientWidth) || sec.clientWidth || window.innerWidth || 400;
     const colsPerRow = containerWidth >= 520 ? 20 : 10;
 
     let html = "";
@@ -2954,6 +3536,7 @@ details.card[open] summary { margin-bottom: 8px; }
       toolbar.style.display = "none";
       if ($("jobExtActionBar")) $("jobExtActionBar").style.display = "none";
       if ($("chunkMatrixSection")) $("chunkMatrixSection").style.display = "none";
+      if ($("flywheelRightPane")) $("flywheelRightPane").style.display = "none";
       if ($("jobExemplarBadge")) $("jobExemplarBadge").style.display = "none";
       if ($("btnPreviewExemplar")) $("btnPreviewExemplar").style.display = "none";
       if ($("btnOpenJobDirInline")) $("btnOpenJobDirInline").style.display = "none";
@@ -3138,7 +3721,7 @@ details.card[open] summary { margin-bottom: 8px; }
     });
 
     if (leadSel) {
-      leadSel.innerHTML = '<option value="">不使用（单模型直翻）</option>';
+      leadSel.innerHTML = '<option value="">不使用（自动由主力节点打样）</option>';
       state.apis.forEach(function (a) {
         const opt = document.createElement("option");
         opt.value = a.id;
@@ -3147,9 +3730,16 @@ details.card[open] summary { margin-bottom: 8px; }
         leadSel.appendChild(opt);
       });
     }
-    if ($("extLeadApiHint")) {
-      $("extLeadApiHint").style.display = state.extLeadApiId ? "block" : "none";
-    }
+    updateExtLeadApiHint();
+  }
+
+  function updateExtLeadApiHint() {
+    const el = $("extLeadApiHint");
+    if (!el) return;
+    el.style.display = "block";
+    el.textContent = state.extLeadApiId
+      ? "仅用于开局精翻 1 片标杆及重翻 suspect 异常片，H 场景拒翻仍留主力节点。"
+      : "未选领航节点时，开局将自动路由至主力节点选样并打样 1 片标杆。";
   }
 
   function renderApisList() {
@@ -3223,12 +3813,17 @@ details.card[open] summary { margin-bottom: 8px; }
     state.savePresetTimer = setTimeout(persistLaunchPreset, 350);
   }
 
-  function formatExtPhaseLabel(phase, status) {
+  function formatExtPhaseLabel(phase, status, st) {
+    if (status === "pausing") return "正在暂停";
+    if (status === "paused" || status === "cancelled") return "已暂停";
+    if (phase === "pilot_exemplar") {
+      return (st && (st.pilot_used_main || !st.lead_api_id)) ? "主力打样" : "领航打样";
+    }
     const map = {
       initializing: "初始化",
       selecting_exemplar: "选样",
       pilot_exemplar: "领航打样",
-      warmup: "预热",
+      warmup: "首片预热",
       translating: "主飞轮翻译",
       exporting: "自动导出",
       completed: "已完成",
@@ -3238,8 +3833,6 @@ details.card[open] summary { margin-bottom: 8px; }
       cancelled: "已暂停",
       failed: "执行失败"
     };
-    if (status === "pausing") return "正在暂停";
-    if (status === "paused" || status === "cancelled") return "已暂停";
     if (phase && map[phase]) return map[phase];
     if (status === "failed") return "执行失败";
     if (status === "done") return "已完成";
@@ -3252,7 +3845,7 @@ details.card[open] summary { margin-bottom: 8px; }
 
     const status = String(st.status || "running");
     const isActive = status === "running" || status === "pausing";
-    const phaseLabel = formatExtPhaseLabel(st.phase, status);
+    const phaseLabel = formatExtPhaseLabel(st.phase, status, st);
     const totalN = typeof st.total === "number" ? st.total : (st.chunk_ids || []).length;
     const doneN = typeof st.completed_count === "number" ? st.completed_count : (st.completed || []).length;
     const failN = typeof st.failed_count === "number" ? st.failed_count : Object.keys(st.failed || {}).length;
@@ -3275,9 +3868,18 @@ details.card[open] summary { margin-bottom: 8px; }
       '<span class="badge">' + escapeHtml(phaseLabel) + "</span>",
       "<strong>" + doneN + " / " + totalN + "</strong>"
     ];
+    const execMode = String(st.execution_mode || "");
+    const effLanes = typeof st.effective_lanes === "number" ? st.effective_lanes : Number(st.effective_lanes || 0);
+    if (isActive && execMode === "epoch") {
+      if (effLanes > 1) {
+        badges.push('<span class="badge badge-done_external">' + effLanes + " 路并行</span>");
+      } else {
+        badges.push('<span class="badge">单飞轮</span>');
+      }
+    }
     if (status === "pausing") {
       badges.push('<span class="badge badge-suspect">余 ' + runningN + " 片在途</span>");
-    } else if (status === "running" && runningN > 0) {
+    } else if (status === "running" && runningN > 0 && execMode !== "epoch") {
       badges.push('<span class="badge badge-done_external">并发 ' + runningN + " 片</span>");
     }
     if (exCid) {
@@ -3782,7 +4384,8 @@ details.card[open] summary { margin-bottom: 8px; }
         scope: "abnormal",
         api_id: apiId,
         execution_mode: cfg.execution_mode,
-        concurrency: cfg.concurrency
+        concurrency: cfg.concurrency,
+        epoch_max_lanes: cfg.epoch_max_lanes
       };
       if (cfg.lead_api_id) payload.lead_api_id = cfg.lead_api_id;
       const res = await callTool("app_jobs", payload);
@@ -3810,13 +4413,33 @@ details.card[open] summary { margin-bottom: 8px; }
 
   if ($("extExecModeSeg")) {
     $("extExecModeSeg").addEventListener("click", function (e) {
+      if (e.target && e.target.closest && e.target.closest(".help-tip")) {
+        e.stopPropagation();
+        return;
+      }
       const btn = e.target && e.target.closest ? e.target.closest(".seg-btn") : null;
       if (!btn) return;
       const mode = btn.getAttribute("data-exec-mode");
       if (mode !== "concurrent" && mode !== "epoch") return;
       state.extExecMode = mode;
-      safeStorageSet("agy_tr_ext_exec_mode", mode);
+      safeStorageSet("agy_tr_ext_strategy_v2", mode);
       applyExtExecModeUI();
+    });
+  }
+
+  if ($("chkExtEpochMultiLane")) {
+    $("chkExtEpochMultiLane").addEventListener("change", function (e) {
+      state.extEpochMultiLane = !!e.target.checked;
+      safeStorageSet("agy_tr_ext_epoch_multi_lane", state.extEpochMultiLane ? "1" : "0");
+      applyExtExecModeUI();
+    });
+  }
+
+  if ($("extEpochMaxLanesSelect")) {
+    $("extEpochMaxLanesSelect").addEventListener("change", function (e) {
+      const val = Math.max(2, Math.min(4, parseInt(e.target.value, 10) || 3));
+      state.extEpochMaxLanes = val;
+      safeStorageSet("agy_tr_ext_epoch_max_lanes", val);
     });
   }
 
@@ -3841,9 +4464,7 @@ details.card[open] summary { margin-bottom: 8px; }
   if ($("extLeadApiSelect")) {
     $("extLeadApiSelect").addEventListener("change", function (e) {
       state.extLeadApiId = e.target.value || "";
-      if ($("extLeadApiHint")) {
-        $("extLeadApiHint").style.display = state.extLeadApiId ? "block" : "none";
-      }
+      updateExtLeadApiHint();
     });
   }
 
@@ -3879,6 +4500,7 @@ details.card[open] summary { margin-bottom: 8px; }
       api_id: cfg.api_id,
       execution_mode: cfg.execution_mode,
       concurrency: cfg.concurrency,
+      epoch_max_lanes: cfg.epoch_max_lanes,
       scope: scope,
       target_chars: targetChars,
       max_chars: maxChars
@@ -3937,7 +4559,17 @@ details.card[open] summary { margin-bottom: 8px; }
       await loadLaunchPreset();
       if (res && res.task_id) {
         startPollingExternalTask(res.task_id, newProjectId || state.currentJobId);
-        showToast(scope === "pilot_only" ? "已启动领航/试译打样任务" : "已启动全篇外部 API 直翻任务", "success");
+        let launchMsg;
+        if (scope === "pilot_only") {
+          launchMsg = !cfg.lead_api_id
+            ? "未选领航节点，已自动使用主力节点打样试译 1 片"
+            : "已启动领航打样试译任务";
+        } else {
+          launchMsg = !cfg.lead_api_id
+            ? "未选领航节点，已启动全篇直翻（开局将由主力节点自动打样）"
+            : "已启动全篇外部 API 直翻任务";
+        }
+        showToast(launchMsg, "success");
       }
     } catch (err) {
       showToast("启动外部 API 直翻失败: " + err.message, "danger");
@@ -3989,7 +4621,8 @@ details.card[open] summary { margin-bottom: 8px; }
         scope: scope,
         api_id: cfg.api_id,
         execution_mode: cfg.execution_mode,
-        concurrency: cfg.concurrency
+        concurrency: cfg.concurrency,
+        epoch_max_lanes: cfg.epoch_max_lanes
       };
       if (cfg.lead_api_id) payload.lead_api_id = cfg.lead_api_id;
       const res = await callTool("app_jobs", payload);
@@ -4000,7 +4633,15 @@ details.card[open] summary { margin-bottom: 8px; }
       }
       if (res && res.task_id) {
         startPollingExternalTask(res.task_id, state.currentJobId);
-        showToast(scope === "abnormal" ? "已启动异常片分流重翻" : "已启动剩余切片续翻", "success");
+        let resumeMsg;
+        if (scope === "abnormal") {
+          resumeMsg = "已启动异常片分流重翻";
+        } else if (scope === "pending" && !cfg.lead_api_id && !(state.jobDetail && state.jobDetail.exemplar_chunk_id)) {
+          resumeMsg = "未选领航节点，已启动续翻（无标杆时将由主力节点自动打样）";
+        } else {
+          resumeMsg = "已启动剩余切片续翻";
+        }
+        showToast(resumeMsg, "success");
       }
     } catch (err) {
       showToast("启动外部 API 任务失败: " + err.message, "danger");
@@ -4063,13 +4704,13 @@ details.card[open] summary { margin-bottom: 8px; }
     });
   }
 
-  // Matrix filter, pagination, click-to-edit modal & responsive decimal column layout
+  // Matrix filter, pagination, click-to-edit modal & responsive decimal column layout (strictly isolated from right flywheel pane)
   if ($("btnMatrixAbnormalFilter")) {
     $("btnMatrixAbnormalFilter").addEventListener("click", async function () {
       state.matrixFilter = state.matrixFilter === "abnormal" ? "all" : "abnormal";
       state.matrixPage = 1;
       state.matrixUserPaged = false;
-      await loadChunkPage(1);
+      await loadChunkPage(1, { matrixOnly: true });
     });
   }
 
@@ -4077,7 +4718,7 @@ details.card[open] summary { margin-bottom: 8px; }
     $("btnMatrixPrev").addEventListener("click", async function () {
       if (state.matrixPage > 1) {
         state.matrixUserPaged = true;
-        await loadChunkPage(state.matrixPage - 1);
+        await loadChunkPage(state.matrixPage - 1, { matrixOnly: true });
       }
     });
   }
@@ -4087,7 +4728,7 @@ details.card[open] summary { margin-bottom: 8px; }
       const tp = (state.matrixData && state.matrixData.total_pages) || 1;
       if (state.matrixPage < tp) {
         state.matrixUserPaged = true;
-        await loadChunkPage(state.matrixPage + 1);
+        await loadChunkPage(state.matrixPage + 1, { matrixOnly: true });
       }
     });
   }
@@ -4096,7 +4737,48 @@ details.card[open] summary { margin-bottom: 8px; }
     $("matrixPageSelect").addEventListener("change", async function (e) {
       const p = parseInt(e.target.value, 10) || 1;
       state.matrixUserPaged = true;
-      await loadChunkPage(p);
+      await loadChunkPage(p, { matrixOnly: true });
+    });
+  }
+
+  if ($("flywheelLanesBody")) {
+    $("flywheelLanesBody").addEventListener("click", function (e) {
+      const cell = e.target && e.target.closest ? e.target.closest(".fw-round-cell") : null;
+      if (!cell || !cell.dataset) return;
+      const laneIdx = parseInt(cell.dataset.lane, 10);
+      const roundNum = parseInt(cell.dataset.round, 10);
+      if (isNaN(laneIdx) || isNaN(roundNum)) return;
+      openEpochSummaryModal(laneIdx, roundNum);
+    });
+  }
+
+  if ($("epochSummaryOverlay")) {
+    $("epochSummaryOverlay").addEventListener("click", function (e) {
+      if (e.target === $("epochSummaryOverlay")) {
+        closeOverlay("epochSummaryOverlay");
+      }
+    });
+  }
+
+  if ($("btnEpochCopySummary")) {
+    $("btnEpochCopySummary").addEventListener("click", function () {
+      if (!state.epochModalCopyText) {
+        showToast("当前无状态卡内容可复制", "info");
+        return;
+      }
+      copyTextWithFallback(state.epochModalCopyText, "已复制本轮状态卡");
+    });
+  }
+
+  if ($("btnCopyDiscoveredTerms")) {
+    $("btnCopyDiscoveredTerms").addEventListener("click", function () {
+      handleDiscoveredTermsAction("copy");
+    });
+  }
+
+  if ($("btnExportDiscoveredTerms")) {
+    $("btnExportDiscoveredTerms").addEventListener("click", function () {
+      handleDiscoveredTermsAction("export");
     });
   }
 
@@ -4201,14 +4883,22 @@ details.card[open] summary { margin-bottom: 8px; }
   }
 
   if (typeof ResizeObserver === "function" && $("chunkMatrixSection")) {
-    const matrixRo = new ResizeObserver(function () {
-      if (state.matrixData && state.matrixData.total_chunks) {
-        renderChunkMatrix();
-      }
+    const splitShellRo = new ResizeObserver(function () {
+      syncMatrixSplitLayout();
     });
-    matrixRo.observe($("chunkMatrixSection"));
+    splitShellRo.observe($("chunkMatrixSection"));
+
+    if ($("matrixLeftPane")) {
+      const leftPaneRo = new ResizeObserver(function () {
+        if (state.matrixData && state.matrixData.total_chunks) {
+          renderChunkMatrix();
+        }
+      });
+      leftPaneRo.observe($("matrixLeftPane"));
+    }
   } else {
     window.addEventListener("resize", function () {
+      syncMatrixSplitLayout();
       if (state.matrixData && state.matrixData.total_chunks) {
         renderChunkMatrix();
       }
@@ -5018,10 +5708,13 @@ details.card[open] summary { margin-bottom: 8px; }
   (function restoreLocalPrefs() {
     const savedMode = safeStorageGet("agy_tr_launch_mode", "agent");
     state.launchMode = savedMode === "external" ? "external" : "agent";
-    const savedExec = safeStorageGet("agy_tr_ext_exec_mode", "concurrent");
-    state.extExecMode = savedExec === "epoch" ? "epoch" : "concurrent";
+    const savedExec = safeStorageGet("agy_tr_ext_strategy_v2", "epoch");
+    state.extExecMode = savedExec === "concurrent" ? "concurrent" : "epoch";
     const savedConc = parseInt(safeStorageGet("agy_tr_ext_concurrency", "3"), 10);
     state.extConcurrency = !isNaN(savedConc) ? Math.max(1, Math.min(5, savedConc)) : 3;
+    state.extEpochMultiLane = safeStorageGet("agy_tr_ext_epoch_multi_lane", "0") === "1";
+    const savedMaxLanes = parseInt(safeStorageGet("agy_tr_ext_epoch_max_lanes", "3"), 10);
+    state.extEpochMaxLanes = !isNaN(savedMaxLanes) ? Math.max(2, Math.min(4, savedMaxLanes)) : 3;
     applyLaunchModeUI();
     applyExtExecModeUI();
   })();

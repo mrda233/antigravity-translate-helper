@@ -319,6 +319,7 @@ class TranslateMCPServer:
                                 "chunk_detail",
                                 "save_chunk",
                                 "export",
+                                "export_terms",
                                 "import_fixes",
                                 "open_job_dir",
                                 "delete_job",
@@ -340,6 +341,7 @@ class TranslateMCPServer:
                         "use_exemplar": {"type": "boolean"},
                         "epoch_max_chunks": {"type": "integer"},
                         "epoch_max_chars": {"type": "integer"},
+                        "epoch_max_lanes": {"type": "integer"},
                         "source_path": {"type": "string"},
                         "guide_path": {"type": "string"},
                         "guide_text": {"type": "string"},
@@ -787,6 +789,7 @@ class TranslateMCPServer:
                 use_exemplar=args.get("use_exemplar"),
                 epoch_max_chunks=int(args.get("epoch_max_chunks", 8)),
                 epoch_max_chars=int(args.get("epoch_max_chars", 30000)),
+                epoch_max_lanes=int(args.get("epoch_max_lanes") or 1),
             )
             return _tool_result(res)
         if action == "ext_translate":
@@ -802,6 +805,7 @@ class TranslateMCPServer:
                 use_exemplar=args.get("use_exemplar"),
                 epoch_max_chunks=int(args.get("epoch_max_chunks", 8)),
                 epoch_max_chars=int(args.get("epoch_max_chars", 30000)),
+                epoch_max_lanes=int(args.get("epoch_max_lanes") or 1),
             )
             return _tool_result(res)
         if action == "ext_cancel":
@@ -853,6 +857,9 @@ class TranslateMCPServer:
                 output_path=out_path,
                 include_anchors=bool(args.get("include_anchors", True)),
             )
+            return _tool_result(res)
+        if action == "export_terms":
+            res = self.engine.export_discovered_terms(str(args["project_id"]))
             return _tool_result(res)
         if action == "import_fixes":
             res = self.engine.import_manual_fixes(

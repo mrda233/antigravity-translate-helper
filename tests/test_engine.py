@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import http.server
 import json
 import os
@@ -1784,12 +1785,15 @@ class TestExternalAutoTranslateFlywheel(unittest.TestCase):
         self.assertIn("1", st["abnormal_chunk_ids"])
         self.assertTrue(st["exported_path"])
 
-        # Inspect all 5 requests (chunks 0, 1, 2, 3, 4)
-        reqs = _ProgrammableOpenAIHandler.captured
+        # Inspect all requests: 5 chunk translations (0, 1, 2, 3, 4) + 1 pre-reset story_state summary
+        all_reqs = _ProgrammableOpenAIHandler.captured
+        summary_reqs = [r for r in all_reqs if "翻译状态卡" in r["body"]["messages"][-1]["content"]]
+        reqs = [r for r in all_reqs if "翻译状态卡" not in r["body"]["messages"][-1]["content"]]
         self.assertEqual(len(reqs), 5)
+        self.assertEqual(len(summary_reqs), 1)
 
-        # Every request preserves fixed_prefix_messages: [system, user(5), assistant(5)]
-        for r in reqs:
+        # Every request (including summary) preserves fixed_prefix_messages: [system, user(5), assistant(5)]
+        for r in all_reqs:
             msgs = r["body"]["messages"]
             self.assertEqual(msgs[0]["role"], "system")
             self.assertEqual(msgs[1]["role"], "user")
@@ -2251,6 +2255,401 @@ class TestExternalAutoTranslateFlywheel(unittest.TestCase):
         self.assertTrue(s2["exported_path"])
         self.assertTrue(Path(s2["exported_path"]).is_file())
 
+    def test_epoch_effective_lanes_auto_calculation_and_downgrade(self):
+        calc = translator_engine._compute_effective_epoch_lanes
+        # Default epoch_max_chunks=8 boundary checks
+        self.assertEqual(calc(10, epoch_max_lanes=3, epoch_max_chunks=8), 1)
+        self.assertEqual(calc(15, epoch_max_lanes=4, epoch_max_chunks=8), 1)
+        self.assertEqual(calc(16, epoch_max_lanes=3, epoch_max_chunks=8), 2)
+        self.assertEqual(calc(23, epoch_max_lanes=4, epoch_max_chunks=8), 2)
+        self.assertEqual(calc(24, epoch_max_lanes=3, epoch_max_chunks=8), 3)
+        self.assertEqual(calc(36, epoch_max_lanes=3, epoch_max_chunks=8), 3)
+        self.assertEqual(calc(36, epoch_max_lanes=4, epoch_max_chunks=8), 4)
+        # Upper clamp at 4 even if caller passes larger value
+        self.assertEqual(calc(100, epoch_max_lanes=9, epoch_max_chunks=8), 4)
+        # Lower clamp at 1
+        self.assertEqual(calc(36, epoch_max_lanes=0, epoch_max_chunks=8), 1)
+
+    def test_split_epoch_lanes_contiguous_and_scene_break_adjustment(self):
+        split_fn = translator_engine._split_epoch_lanes
+
+        # 24 chunks into 3 lanes -> theoretical cuts at 8 and 16
+        # Place scene break at 7 (cut-1) and 17 (cut+1) to verify +-1 snapping
+        items = []
+        for i in range(24):
+            if i == 7:
+                txt = "=====\n【妃愛】\n「ここから新しいシーンだよ！」"
+            elif i == 17:
+                txt = "\n\n【華乃】\n「場面転換したね。」"
+            else:
+                txt = f"【妃愛】\n「通常シーン第{i}幕のセリフ。」"
+            items.append({"chunk_id": str(i), "source_text": txt})
+
+        lanes = split_fn(items, 3)
+        self.assertEqual(len(lanes), 3)
+        # Verify contiguous order with no drop or duplication
+        flattened = [x["chunk_id"] for ln in lanes for x in ln]
+        self.assertEqual(flattened, [str(i) for i in range(24)])
+        # Cut 0 snapped from 8 -> 7 (==== scene break); Cut 1 snapped from 16 -> 17 (consecutive blank lines)
+        self.assertEqual([x["chunk_id"] for x in lanes[0]], [str(i) for i in range(0, 7)])
+        self.assertEqual([x["chunk_id"] for x in lanes[1]], [str(i) for i in range(7, 17)])
+        self.assertEqual([x["chunk_id"] for x in lanes[2]], [str(i) for i in range(17, 24)])
+        for ln in lanes:
+            self.assertGreaterEqual(len(ln), 4)
+
+        # Verify min lane size >= 4 protection (8 chunks into 2 lanes -> cuts=[4], scene break at 3 must NOT shrink lane 0 to 3)
+        small_items = [
+            {
+                "chunk_id": str(i),
+                "source_text": "★★★\n「転換」" if i == 3 else f"「普通第{i}幕」",
+            }
+            for i in range(8)
+        ]
+        small_lanes = split_fn(small_items, 2)
+        self.assertEqual([len(ln) for ln in small_lanes], [4, 4])
+
+    def test_epoch_multi_lane_serial_warmup_before_parallel_dispatch(self):
+        chunks = [
+            f"【妃愛】\n「お兄ちゃん、並列エポック第{i}幕のセリフをしっかり聞いてね！」\n"
+            for i in range(16)
+        ]
+        pid = self._create_multi_chunk_project("proj_epoch_warmup", chunks)
+
+        events = []
+        ev_lock = threading.Lock()
+        warmup_finished = threading.Event()
+        parallel_started_before_warmup_done = []
+
+        def _warmup_handler(path, auth, body):
+            user_txt = body["messages"][-1]["content"]
+            src_part = user_txt.split("<source_text>", 1)[-1]
+            m = re.search(r"並列エポック第(\d+)幕", src_part)
+            cid = m.group(1) if m else "?"
+            with ev_lock:
+                events.append(("start", cid))
+            if cid == "0":
+                time.sleep(0.08)
+                with ev_lock:
+                    events.append(("end", cid))
+                warmup_finished.set()
+            else:
+                if not warmup_finished.is_set():
+                    with ev_lock:
+                        parallel_started_before_warmup_done.append(cid)
+            return f"【妃爱】\n「哥哥，请好好听着并列精翻第{cid}幕的台词哦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _warmup_handler
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="epoch",
+            epoch_max_chunks=8,
+            epoch_max_lanes=2,
+            use_exemplar=False,
+            timeout_override=5.0,
+        )
+        self.assertEqual(disp["epoch_max_lanes"], 2)
+        self.assertEqual(disp["effective_lanes"], 2)
+
+        st = self.engine.wait_external_task(disp["task_id"], timeout=15.0)
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(st["effective_lanes"], 2)
+        self.assertEqual(st["epoch_max_lanes"], 2)
+        self.assertEqual(st["completed_count"], 16)
+        self.assertEqual(parallel_started_before_warmup_done, [])
+        self.assertEqual(events[0], ("start", "0"))
+        self.assertEqual(events[1], ("end", "0"))
+
+    def test_epoch_multi_lane_history_isolation_and_cold_seam_context(self):
+        chunks = []
+        for i in range(16):
+            if i == 7:
+                # Build ~1000-char multi-line chunk so cold-seam tail must truncate cleanly to <= 600 chars at line boundary
+                lines = [f"【妃愛】「第7幕の長い前情テスト行{ln:02d}：ここは物語の重要な伏線だよ！」" for ln in range(30)]
+                chunks.append("\n".join(lines) + "\n")
+            else:
+                chunks.append(f"【妃愛】\n「お兄ちゃん、隔離テスト第{i}幕のセリフをしっかり聞いてね！」\n")
+        pid = self._create_multi_chunk_project("proj_epoch_iso", chunks)
+
+        captured_by_cid = {}
+        cap_lock = threading.Lock()
+        lane0_chunk1_gate = threading.Event()
+
+        def _iso_handler(path, auth, body):
+            msgs = copy.deepcopy(body["messages"])
+            user_txt = msgs[-1]["content"]
+            src_part = user_txt.split("<source_text>", 1)[-1]
+            if "第7幕の長い前情テスト行" in src_part:
+                cid = "7"
+            else:
+                m = re.search(r"隔離テスト第(\d+)幕", src_part)
+                cid = m.group(1) if m else "?"
+            # Delay lane 0 chunk 1 briefly so lane 1 chunk 8 definitely hits cold seam before chunk 7 is done
+            if cid == "1":
+                lane0_chunk1_gate.wait(timeout=1.5)
+            with cap_lock:
+                captured_by_cid[cid] = msgs
+            if cid == "8":
+                lane0_chunk1_gate.set()
+            if cid == "7":
+                return "\n".join(f"【妃爱】「第7幕长前情测试行{ln:02d}：这里是故事的重要伏笔哦！」" for ln in range(30))
+            return f"【妃爱】\n「哥哥，请好好听着隔离精翻第{cid}幕的台词哦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _iso_handler
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="epoch",
+            epoch_max_chunks=8,
+            epoch_max_lanes=2,
+            use_exemplar=False,
+            timeout_override=5.0,
+        )
+        st = self.engine.wait_external_task(disp["task_id"], timeout=15.0)
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(st["completed_count"], 16)
+
+        # 1. Cold-seam head (chunk 8) must carry <prev_context_source_only> with <= 600 chars on whole-line boundary
+        msgs_8 = captured_by_cid["8"]
+        self.assertEqual(len(msgs_8), 2)  # [system, user(8)]
+        u8_content = msgs_8[-1]["content"]
+        self.assertIn("<prev_context_source_only>", u8_content)
+        self.assertIn("仅作前情语境参考，严禁翻译或计入行数", u8_content)
+        ctx_block = u8_content.split("<prev_context_source_only>\n", 1)[1].split("\n</prev_context_source_only>", 1)[0]
+        # Strip the 1-line instruction header to measure the extracted source tail
+        tail_lines = ctx_block.splitlines()[1:]
+        tail_text = "\n".join(tail_lines)
+        self.assertGreater(len(tail_text), 200)
+        self.assertLessEqual(len(tail_text), 600)
+        # Whole-line boundary: every line starts with 【妃愛】
+        for ln in tail_lines:
+            self.assertTrue(ln.startswith("【妃愛】「第7幕の長い前情テスト行"), f"Broken line boundary: {ln}")
+
+        # 2. Lane 1 chunk 9 MUST preserve chunk 8's exact user message in epoch_history (KV cache prefix invariant)
+        msgs_9 = captured_by_cid["9"]
+        self.assertEqual(msgs_9[0], msgs_8[0])  # byte-identical system prompt
+        self.assertEqual(msgs_9[1], msgs_8[1])  # byte-identical chunk 8 user message with <prev_context_source_only>
+
+        # 3. Strict history isolation: lane 0 never sees chunks 8..15; lane 1 never sees chunks 0..7 in history
+        for cid_i in range(0, 8):
+            hist_msgs = captured_by_cid[str(cid_i)][1:-1]
+            for m in hist_msgs:
+                for other in range(8, 16):
+                    self.assertNotIn(f"隔離テスト第{other}幕", m["content"])
+                    self.assertNotIn(f"隔离精翻第{other}幕", m["content"])
+        for cid_i in range(8, 16):
+            hist_msgs = captured_by_cid[str(cid_i)][1:-1]
+            for m in hist_msgs:
+                for other in range(0, 7):
+                    self.assertNotIn(f"隔離テスト第{other}幕", m["content"])
+                    self.assertNotIn(f"隔离精翻第{other}幕", m["content"])
+
+    def test_epoch_multi_lane_graceful_drain_pausing_to_paused(self):
+        chunks = [
+            f"【妃愛】\n「お兄ちゃん、一時停止テスト第{i}幕のセリフをしっかり聞いてね！」\n"
+            for i in range(16)
+        ]
+        pid = self._create_multi_chunk_project("proj_epoch_drain", chunks)
+
+        both_in_flight = threading.Barrier(2, timeout=5.0)
+        both_reached = threading.Event()
+        release_in_flight = threading.Event()
+        in_flight_cids = set()
+        if_lock = threading.Lock()
+
+        def _drain_handler(path, auth, body):
+            user_txt = body["messages"][-1]["content"]
+            src_part = user_txt.split("<source_text>", 1)[-1]
+            m = re.search(r"一時停止テスト第(\d+)幕", src_part)
+            cid = m.group(1) if m else "?"
+            if cid in ("1", "8"):
+                with if_lock:
+                    in_flight_cids.add(cid)
+                both_in_flight.wait()
+                both_reached.set()
+                release_in_flight.wait(timeout=5.0)
+            return f"【妃爱】\n「哥哥，请好好听着暂停排空第{cid}幕的台词哦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _drain_handler
+        disp = self.engine.start_external_translate(
+            project_id=pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="epoch",
+            epoch_max_chunks=8,
+            epoch_max_lanes=2,
+            use_exemplar=False,
+            timeout_override=5.0,
+        )
+        tid = disp["task_id"]
+        self.assertTrue(both_reached.wait(timeout=5.0))
+
+        # Request pause while both lanes have an in-flight chunk (1 and 8)
+        cancel_res = self.engine.cancel_external_task(task_id=tid)
+        self.assertEqual(cancel_res["status"], "pausing")
+        self.assertEqual(cancel_res["in_flight_count"], 2)
+
+        # Allow in-flight chunks to finish and drain cleanly
+        release_in_flight.set()
+        final_st = self.engine.wait_external_task(tid, timeout=10.0)
+        self.assertEqual(final_st["status"], "paused")
+        self.assertEqual(final_st["in_flight_count"], 0)
+
+        # Verify warmup chunk 0 + both in-flight chunks (1, 8) persisted as done; next chunks (2, 9) stayed pending
+        cp = translator_engine.read_json(self.engine._paths(pid)["checkpoint"])
+        self.assertEqual(cp["chunks"]["0"]["status"], "done")
+        self.assertEqual(cp["chunks"]["1"]["status"], "done")
+        self.assertEqual(cp["chunks"]["8"]["status"], "done")
+        self.assertEqual(cp["chunks"]["2"]["status"], "pending")
+        self.assertEqual(cp["chunks"]["9"]["status"], "pending")
+
+    def test_auto_main_pilot_without_lead_api_and_selection_thinking_guard(self):
+        # Case 1: lead_api_id="" + >= 3 chunks + scope="pilot_only" -> auto Stage 1 + Stage 2 on main_api
+        chunks_4 = [
+            f"【妃愛】\n「お兄ちゃん、自動主力パイロット第{i}幕のセリフをしっかり聞いてね！」\n"
+            for i in range(4)
+        ]
+        pid1 = self._create_multi_chunk_project("proj_auto_pilot_only_4", chunks_4)
+        captured_bodies = []
+
+        def _handler1(path, auth, body):
+            captured_bodies.append(body)
+            sys_txt = body["messages"][0]["content"]
+            if "selecting translation exemplar chunks" in sys_txt:
+                return json.dumps({"top_chunk_ids": ["1", "2"]})
+            return "【妃爱】\n「哥哥，请好好听着自动主力打样测试的台词哦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _handler1
+        disp1 = self.engine.start_external_translate(
+            project_id=pid1,
+            scope="pilot_only",
+            api_profile_id="main_api",
+            lead_api_id="",
+            timeout_override=5.0,
+        )
+        st1 = self.engine.wait_external_task(disp1["task_id"], timeout=10.0)
+        self.assertEqual(st1["status"], "done")
+        self.assertTrue(st1["pilot_used_main"])
+        self.assertLessEqual(
+            len(json.dumps(st1, ensure_ascii=False).encode("utf-8")),
+            translator_engine.MAX_EXT_TASK_STATUS_BYTES,
+        )
+        cp1 = translator_engine.read_json(self.engine._paths(pid1)["checkpoint"])
+        ex_cid1 = cp1.get("exemplar_chunk_id")
+        self.assertEqual(ex_cid1, "1")
+        self.assertEqual(cp1["chunks"][ex_cid1]["translated_by"], "main_exemplar")
+        self.assertEqual(len(captured_bodies), 2)
+        self.assertEqual(captured_bodies[0].get("max_tokens"), 1024)
+
+        # Case 2: lead_api_id="" + >= 3 chunks + scope="pending" (default use_exemplar=None)
+        pid2 = self._create_multi_chunk_project("proj_auto_pilot_pending_4", chunks_4)
+        pending_reqs = []
+
+        def _handler2(path, auth, body):
+            pending_reqs.append(body)
+            sys_txt = body["messages"][0]["content"]
+            if "selecting translation exemplar chunks" in sys_txt:
+                return json.dumps({"top_chunk_ids": ["2", "0"]})
+            user_txt = body["messages"][-1]["content"]
+            m = re.search(r"自動主力パイロット第(\d+)幕", user_txt)
+            idx = m.group(1) if m else "X"
+            return f"【妃爱】\n「哥哥，请好好听着第{idx}幕的主力译文哦！」"
+
+        _ProgrammableOpenAIHandler.handler_fn = _handler2
+        disp2 = self.engine.start_external_translate(
+            project_id=pid2,
+            scope="pending",
+            api_profile_id="main_api",
+            lead_api_id="",
+            execution_mode="concurrent",
+            concurrency=2,
+            timeout_override=5.0,
+        )
+        st2 = self.engine.wait_external_task(disp2["task_id"], timeout=10.0)
+        self.assertEqual(st2["status"], "done")
+        self.assertTrue(st2["pilot_used_main"])
+        cp2 = translator_engine.read_json(self.engine._paths(pid2)["checkpoint"])
+        self.assertEqual(cp2.get("exemplar_chunk_id"), "2")
+        self.assertEqual(cp2["chunks"]["2"]["translated_by"], "main_exemplar")
+        # Subsequent translation requests (after selection + pilot) carry [system, ex_u, ex_a]
+        trans_reqs = [
+            b for b in pending_reqs if "selecting translation exemplar chunks" not in b["messages"][0]["content"]
+        ]
+        self.assertGreaterEqual(len(trans_reqs), 4)
+        # First trans req is pilot (1 system + 1 user), subsequent ones include exemplar pair (len >= 4)
+        follow_reqs = [b for b in trans_reqs if len(b["messages"]) >= 4]
+        self.assertEqual(len(follow_reqs), 3)
+        for b in follow_reqs:
+            self.assertEqual(b["messages"][1]["role"], "user")
+            self.assertEqual(b["messages"][2]["role"], "assistant")
+            self.assertIn("第2幕", b["messages"][2]["content"])
+
+        # Case 3: lead_api_id="" + < 3 chunks + scope="pilot_only" -> still persists exemplar & main_exemplar
+        chunks_2 = [
+            f"【妃愛】\n「お兄ちゃん、小規模テスト第{i}幕のセリフだよ！」\n"
+            for i in range(2)
+        ]
+        pid3 = self._create_multi_chunk_project("proj_auto_pilot_lt3", chunks_2)
+        _ProgrammableOpenAIHandler.handler_fn = lambda p, a, b: "【妃爱】\n「哥哥，这是小规模测试的台词哦！」"
+        disp3 = self.engine.start_external_translate(
+            project_id=pid3,
+            scope="pilot_only",
+            api_profile_id="main_api",
+            lead_api_id="",
+            timeout_override=5.0,
+        )
+        st3 = self.engine.wait_external_task(disp3["task_id"], timeout=10.0)
+        self.assertEqual(st3["status"], "done")
+        self.assertTrue(st3["pilot_used_main"])
+        cp3 = translator_engine.read_json(self.engine._paths(pid3)["checkpoint"])
+        self.assertEqual(cp3.get("exemplar_chunk_id"), "0")
+        self.assertEqual(cp3["chunks"]["0"]["translated_by"], "main_exemplar")
+
+        # Case 4: Stage 1 selection guard for DeepInfra profile with reasoning_effort
+        deepinfra_prof = {
+            "id": "deepinfra_sel_test",
+            "name": "DeepInfra Main",
+            "base_url": "https://api.deepinfra.com/v1/openai",
+            "model": "zai-org/GLM-4.7-Flash",
+            "api_key": "DI_KEY",
+            "reasoning_effort": "high",
+        }
+        sel_bodies = []
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {"choices": [{"message": {"content": '{"top_chunk_ids": ["1", "0"]}'}}]}
+                ).encode("utf-8")
+
+        def _fake_open(req, timeout=15.0):
+            sel_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _Resp()
+
+        cands = [
+            {"chunk_id": "0", "source_text": "【A】「テスト0」", "unique_speakers": 1, "dialogue_ratio": 0.5},
+            {"chunk_id": "1", "source_text": "【B】「テスト1」", "unique_speakers": 2, "dialogue_ratio": 0.8},
+        ]
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_open):
+            picked = self.engine._select_exemplar_candidates_with_model(
+                profile=deepinfra_prof,
+                candidates=cands,
+                cancel_event=threading.Event(),
+            )
+        self.assertEqual(picked, ["1", "0"])
+        self.assertEqual(len(sel_bodies), 1)
+        self.assertEqual(sel_bodies[0].get("max_tokens"), 1024)
+        self.assertEqual(sel_bodies[0].get("thinking"), {"type": "enabled", "budget_tokens": 512})
+        self.assertNotIn("reasoning_effort", sel_bodies[0])
+
 
 class TestGlobalStyleGuideGlossary(unittest.TestCase):
     """Tests for global style guide glossary persistence, layered merge, and static pre-filtering."""
@@ -2627,6 +3026,616 @@ class TestGlobalStyleGuideGlossary(unittest.TestCase):
         self.assertEqual(captured_bodies[1].get("reasoning_effort"), "medium")
         self.assertNotIn("reasoning_effort", captured_bodies[2])
         self.assertEqual(captured_bodies[3].get("reasoning_effort"), "medium")
+
+
+class TestEpochStoryStateAndFlywheel(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.engine = TranslatorEngine(self.root / "PLUGIN_DATA")
+        self.engine._retry_base_delay = 0.01
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _make_sample_file(self, name: str, chunks_count: int, chars_per_chunk: int = 300) -> Path:
+        parts = []
+        unit = "物語が進む様子です。"
+        repeat_n = max(10, (chars_per_chunk + len(unit) - 1) // len(unit))
+        for i in range(chunks_count):
+            body = f"【角色A】\n「第{i + 1}段の会話テストです。" + (unit * repeat_n) + "」"
+            parts.append(body)
+        p = self.root / name
+        p.write_text("\n\n".join(parts), encoding="utf-8")
+        return p
+
+    def test_extract_terms_from_story_state_variants_and_filtering(self):
+        summary = (
+            "时空与氛围：放学后的学生会室，气氛轻松吐槽。\n"
+            "关系与称呼：妃爱对主角改口称呼更亲昵。\n"
+            "临时专词与梗：先輩 -> 学长（已有全局词）；"
+            "「ぽんこつ」= 废柴（口癖昵称）；"
+            "マジ卍 → 真绝了(流行语)；"
+            "秘密基地 => 秘密基地（旧词重出）\n"
+            "黒歴史 -> 黑历史\n"
+            "关键事件：两人决定周末去海边。"
+        )
+        existing = {"先輩", "秘密基地"}
+        extracted = translator_engine._extract_terms_from_story_state(summary, existing)
+        by_src = {t["src"]: t for t in extracted}
+        self.assertNotIn("先輩", by_src)
+        self.assertNotIn("秘密基地", by_src)
+        self.assertEqual(set(by_src.keys()), {"ぽんこつ", "マジ卍", "黒歴史"})
+        self.assertEqual(by_src["ぽんこつ"]["dst"], "废柴")
+        self.assertEqual(by_src["ぽんこつ"]["info"], "口癖昵称")
+        self.assertEqual(by_src["マジ卍"]["dst"], "真绝了")
+        self.assertEqual(by_src["マジ卍"]["info"], "流行语")
+        self.assertEqual(by_src["黒歴史"]["dst"], "黑历史")
+        self.assertEqual(by_src["黒歴史"]["info"], "")
+
+        # "无" / "暂无" must return empty
+        empty_summary = (
+            "时空与氛围：清晨教室。\n"
+            "关系与称呼：无\n"
+            "临时专词与梗：无\n"
+            "关键事件：无"
+        )
+        self.assertEqual(translator_engine._extract_terms_from_story_state(empty_summary, set()), [])
+
+    def test_epoch_max_chunks_and_max_chars_summary_injection_and_cache_prefix(self):
+        # Create global guide glossary + work project glossary to verify cross-layer filtering
+        self.engine.save_global_style_guide(
+            {
+                "id": "sg_global_terms",
+                "name": "全局词库规范",
+                "content": "# 全局规范\n自然口语。",
+                "glossary": [{"src": "既知全局詞", "dst": "已知全局词", "info": "全局"}],
+            }
+        )
+        self.engine.save_work_project(
+            {
+                "id": "wp_terms",
+                "name": "测试作品",
+                "style_guide_md": "# 作品规范\n口语化。",
+                "glossary": [{"src": "既知作品詞", "dst": "已知作品词", "info": "作品"}],
+            }
+        )
+
+        src_file = self._make_sample_file("epoch_5.txt", chunks_count=5, chars_per_chunk=300)
+        init1 = self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_ep_chunks",
+            style_guide_ids=["sg_global_terms"],
+            work_project_id="wp_terms",
+            target_chars=260,
+            max_chars=360,
+        )
+        self.assertEqual(init1["total_chunks"], 5)
+        # Mark chunk 0 as persisted done exemplar to verify fixed root prefix [system + exemplar] stays byte-identical
+        paths = self.engine._paths("job_ep_chunks")
+        cp = json.loads(paths["checkpoint"].read_text(encoding="utf-8"))
+        cp["chunks"]["0"]["status"] = "done"
+        cp["chunks"]["0"]["text"] = "【角色A】\n「标杆片第1段译文示例，确保长度比例正常通过质检。」" + ("标杆内容。" * 25)
+        cp["exemplar_chunk_id"] = "0"
+        atomic_write_json(paths["checkpoint"], cp)
+
+        self.engine.save_api_config(
+            {
+                "id": "api_high_re",
+                "name": "High Reasoning Main",
+                "base_url": "https://mock.local/v1",
+                "model": "mock-main",
+                "api_key": "k1",
+                "reasoning_effort": "high",
+            }
+        )
+
+        captured_reqs = []
+        long_tail = "补" * 260  # force > 240 chars to test hard truncation
+
+        class _Resp:
+            def __init__(self, text: str):
+                self._text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": self._text}}]}).encode("utf-8")
+
+        def _fake_open(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            captured_reqs.append(body)
+            last_user = body["messages"][-1]["content"]
+            if "翻译状态卡" in last_user:
+                card = (
+                    "时空与氛围：黄昏教室，略带害羞。\n"
+                    "关系与称呼：角色A开始直呼名字。\n"
+                    "临时专词与梗：既知全局詞 -> 已知全局词；既知作品詞 -> 已知作品词；新梗A -> 超级梗A（新出现）\n"
+                    f"关键事件：约定明天放学见面。{long_tail}"
+                )
+                return _Resp(card)
+            # Echo a clean Chinese translation matching source length
+            m_src = re.search(r"<source_text>\n(.*?)\n</source_text>", last_user, re.S)
+            src_len = len(m_src.group(1)) if m_src else 200
+            txt = "【角色A】\n「" + ("译文测试内容。" * max(10, src_len // 7)) + "」"
+            return _Resp(txt)
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_open):
+            res = self.engine.start_external_translate(
+                project_id="job_ep_chunks",
+                api_profile_id="api_high_re",
+                execution_mode="epoch",
+                use_exemplar=True,
+                epoch_max_chunks=2,
+                epoch_max_chars=50000,
+                epoch_max_lanes=1,
+            )
+            st = self.engine.wait_external_task(res["task_id"], timeout=10.0)
+
+        self.assertEqual(st["status"], "done")
+        # 4 remaining chunks (1,2,3,4); epoch_max_chunks=2 ->
+        # R1: chunks 1,2 -> len(epoch_history)=2 & has_more -> summary #1! -> keep chunk 2 (+story_state)
+        # R2: chunk 3 -> len(epoch_history)=2 & has_more -> summary #2! -> keep chunk 3 (+story_state)
+        # R3: chunk 4 -> len(epoch_history)=2 & has_more=False -> tail_no_reset (NO summary!)
+        summary_reqs = [b for b in captured_reqs if "翻译状态卡" in b["messages"][-1]["content"]]
+        trans_reqs = [b for b in captured_reqs if "翻译状态卡" not in b["messages"][-1]["content"]]
+        self.assertEqual(len(trans_reqs), 4)
+        self.assertEqual(len(summary_reqs), 2)
+
+        # 1. Verify root prefix [system + exemplar_u + exemplar_a] is byte-identical across ALL requests
+        root_prefix = captured_reqs[0]["messages"][:3]
+        self.assertEqual(root_prefix[0]["role"], "system")
+        self.assertEqual(root_prefix[1]["role"], "user")
+        self.assertEqual(root_prefix[2]["role"], "assistant")
+        for body in captured_reqs:
+            self.assertEqual(body["messages"][:3], root_prefix)
+
+        # 2. Verify summary request #1 is appended right onto hot epoch_history, uses temp=0.2, max_tokens=1024, reasoning_effort downgraded high -> low
+        sum1 = summary_reqs[0]
+        self.assertEqual(sum1["temperature"], 0.2)
+        self.assertEqual(sum1["max_tokens"], 1024)
+        self.assertEqual(sum1.get("reasoning_effort"), "low")
+        # Hot history before summary #1: root(3) + chunk1(2) + chunk2(2) + summary_user(1) = 8
+        self.assertEqual(len(sum1["messages"]), 8)
+        # Main translation requests still keep original reasoning_effort="high"
+        self.assertEqual(trans_reqs[0].get("reasoning_effort"), "high")
+
+        # 3. Verify next translation request after reset injects <story_state> at top of preserved last chunk user msg
+        req_after_reset = trans_reqs[2]  # chunk 3
+        self.assertEqual(len(req_after_reset["messages"]), 6)  # root(3) + preserved_chunk2(2) + chunk3(1)
+        preserved_u = req_after_reset["messages"][3]["content"]
+        self.assertTrue(preserved_u.startswith("<story_state>\n"))
+        self.assertIn("时空与氛围：黄昏教室，略带害羞。", preserved_u)
+        self.assertIn("<source_text>", preserved_u)
+
+        # 4. Verify hard truncation <= 240 chars & discovered_terms filtered existing global/work terms & deduped
+        cp_end = json.loads(paths["checkpoint"].read_text(encoding="utf-8"))
+        fw = cp_end["flywheel"]
+        self.assertEqual(fw["effective_lanes"], 1)
+        rounds = fw["lanes"][0]["rounds"]
+        self.assertEqual([r["status"] for r in rounds], ["summarized", "summarized", "tail_no_reset"])
+        self.assertEqual(rounds[0]["trigger_reason"], "max_chunks")
+        self.assertLessEqual(len(rounds[0]["summary"]), translator_engine.MAX_STORY_STATE_CHARS)
+        disc_terms = cp_end["discovered_terms"]
+        self.assertEqual(len(disc_terms), 1)
+        self.assertEqual(disc_terms[0]["src"], "新梗A")
+        self.assertEqual(disc_terms[0]["dst"], "超级梗A")
+        self.assertEqual(disc_terms[0]["info"], "新出现")
+        self.assertEqual(disc_terms[0]["lane"], 1)
+        self.assertEqual(disc_terms[0]["round"], 1)
+
+        # 5. Also verify max_chars trigger + empty reasoning_effort omission
+        src_file2 = self._make_sample_file("epoch_chars.txt", chunks_count=3, chars_per_chunk=320)
+        init2 = self.engine.init_sample(
+            source_path=str(src_file2),
+            project_id="job_ep_chars",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=300,
+            max_chars=420,
+        )
+        self.assertEqual(init2["total_chunks"], 3)
+        self.engine.save_api_config(
+            {
+                "id": "api_empty_re2",
+                "name": "Empty Reasoning Main",
+                "base_url": "https://mock.local/v1",
+                "model": "mock-main",
+                "api_key": "k2",
+            }
+        )
+        captured_chars = []
+
+        def _fake_open_chars(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            captured_chars.append(body)
+            last_user = body["messages"][-1]["content"]
+            if "翻译状态卡" in last_user:
+                return _Resp(
+                    "时空与氛围：雨夜。\n关系与称呼：无\n临时专词与梗：雨宿り -> 躲雨（字数触发）\n关键事件：开始下雨。"
+                )
+            return _Resp("【角色A】\n「" + ("超长中文译文内容用于触发字符阈值。" * 35) + "」")
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_open_chars):
+            res2 = self.engine.start_external_translate(
+                project_id="job_ep_chars",
+                api_profile_id="api_empty_re2",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=8,
+                epoch_max_chars=1000,
+                epoch_max_lanes=1,
+            )
+            st2 = self.engine.wait_external_task(res2["task_id"], timeout=10.0)
+
+        self.assertEqual(st2["status"], "done")
+        sum_reqs2 = [b for b in captured_chars if "翻译状态卡" in b["messages"][-1]["content"]]
+        self.assertGreaterEqual(len(sum_reqs2), 1)
+        # Empty reasoning_effort profile MUST NOT receive reasoning_effort even during summary
+        self.assertNotIn("reasoning_effort", sum_reqs2[0])
+        cp_chars = json.loads(self.engine._paths("job_ep_chars")["checkpoint"].read_text(encoding="utf-8"))
+        self.assertEqual(cp_chars["flywheel"]["lanes"][0]["rounds"][0]["trigger_reason"], "max_chars")
+
+    def test_epoch_summary_fail_open_keeps_previous_state_and_continues(self):
+        src_file = self._make_sample_file("epoch_failopen.txt", chunks_count=5, chars_per_chunk=300)
+        init_fo = self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_ep_failopen",
+            guide_text="# 规范\n口语。",
+            target_chars=260,
+            max_chars=360,
+        )
+        self.assertEqual(init_fo["total_chunks"], 5)
+        self.engine.save_api_config(
+            {
+                "id": "api_fo",
+                "name": "FailOpen Main",
+                "base_url": "https://mock.local/v1",
+                "model": "mock-main",
+                "api_key": "k1",
+            }
+        )
+
+        sum_call_idx = {"n": 0}
+        captured_trans = []
+
+        class _Resp:
+            def __init__(self, text: str):
+                self._text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": self._text}}]}).encode("utf-8")
+
+        def _fake_open(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            last_user = body["messages"][-1]["content"]
+            if "翻译状态卡" in last_user:
+                sum_call_idx["n"] += 1
+                if sum_call_idx["n"] == 1:
+                    return _Resp(
+                        "时空与氛围：第一轮成功状态卡。\n关系与称呼：无\n临时专词与梗：一期一会 -> 一期一会\n关键事件：第一轮完成。"
+                    )
+                # Second summary fails with refusal / runtime error (Fail-Open must trigger)
+                return _Resp("I am sorry, I cannot fulfill this request.")
+            captured_trans.append(body)
+            return _Resp("【角色A】\n「" + ("正常译文内容持续输出。" * 25) + "」")
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_open):
+            res = self.engine.start_external_translate(
+                project_id="job_ep_failopen",
+                api_profile_id="api_fo",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=2,
+                epoch_max_chars=50000,
+                epoch_max_lanes=1,
+            )
+            st = self.engine.wait_external_task(res["task_id"], timeout=10.0)
+
+        # Translation MUST NOT be aborted by summary failure
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(len(captured_trans), 5)
+
+        # After round 2 summary failed, chunk 4 (index 3) and chunk 5 (index 4) must inherit round 1's story_state
+        req_after_fail = captured_trans[3]
+        preserved_u = req_after_fail["messages"][1]["content"]
+        self.assertIn("第一轮成功状态卡。", preserved_u)
+
+        cp = json.loads(self.engine._paths("job_ep_failopen")["checkpoint"].read_text(encoding="utf-8"))
+        rounds = cp["flywheel"]["lanes"][0]["rounds"]
+        self.assertEqual(rounds[0]["status"], "summarized")
+        self.assertEqual(rounds[1]["status"], "failed")
+        self.assertTrue(rounds[1]["error"])
+        self.assertIn("第一轮成功状态卡。", rounds[1]["inherited_summary"])
+
+    def test_chunk_page_flywheel_compat_export_terms_and_payload_red_lines(self):
+        src_file = self._make_sample_file("epoch_compat.txt", chunks_count=3, chars_per_chunk=220)
+        self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_legacy_compat",
+            guide_text="# 规范\n普通。",
+            target_chars=260,
+            max_chars=360,
+        )
+        # Legacy / non-epoch job has flywheel=None and discovered_terms_count=0
+        pg_legacy = self.engine.get_chunk_page("job_legacy_compat")
+        self.assertIsNone(pg_legacy["flywheel"])
+        self.assertEqual(pg_legacy["discovered_terms_count"], 0)
+
+        # Simulate extreme mega-novel flywheel payload (4 lanes x 60 rounds x 240 chars) + discovered_terms
+        paths = self.engine._paths("job_legacy_compat")
+        cp = json.loads(paths["checkpoint"].read_text(encoding="utf-8"))
+        huge_lanes = []
+        for l_idx in range(4):
+            rds = []
+            for r_no in range(1, 61):
+                rds.append(
+                    {
+                        "round": r_no,
+                        "start_chunk": r_no,
+                        "end_chunk": r_no + 7,
+                        "chunk_count": 8,
+                        "status": "summarized",
+                        "trigger_reason": "max_chunks",
+                        "summary": f"L{l_idx + 1}R{r_no}：" + ("状态卡详细内容测试" * 28),
+                        "inherited_summary": "继承内容" * 40,
+                        "terms": [{"src": f"詞{l_idx}_{r_no}", "dst": f"词{l_idx}_{r_no}", "info": "简注"}],
+                        "error": "",
+                    }
+                )
+            huge_lanes.append(
+                {
+                    "lane_index": l_idx,
+                    "start_chunk": 1,
+                    "end_chunk": 500,
+                    "chunk_ids": [str(i) for i in range(500)],
+                    "total_chunks": 500,
+                    "done_chunks": 480,
+                    "progress_pct": 96.0,
+                    "status": "running",
+                    "rounds": rds,
+                }
+            )
+        cp["flywheel"] = {
+            "execution_mode": "epoch",
+            "effective_lanes": 4,
+            "epoch_max_chunks": 8,
+            "epoch_max_chars": 30000,
+            "updated_at": int(time.time()),
+            "lanes": huge_lanes,
+        }
+        cp["discovered_terms"] = [
+            {"src": "秘術A", "dst": "秘术A", "info": "主角绝招", "lane": 1, "round": 1},
+            {"src": "秘術B", "dst": "秘术B", "info": "", "lane": 2, "round": 3},
+        ]
+        atomic_write_json(paths["checkpoint"], cp)
+
+        pg_huge = self.engine.get_chunk_page("job_legacy_compat")
+        self.assertIsNotNone(pg_huge["flywheel"])
+        self.assertEqual(pg_huge["discovered_terms_count"], 2)
+        # Raw chunk_ids must be stripped from flywheel view
+        self.assertNotIn("chunk_ids", pg_huge["flywheel"]["lanes"][0])
+        pg_bytes = len(json.dumps(pg_huge, ensure_ascii=False).encode("utf-8"))
+        self.assertLessEqual(pg_bytes, translator_engine.MAX_PAYLOAD_BYTES)
+
+        # export_discovered_terms writes discovered_terms.txt and returns formatted text
+        exp = self.engine.export_discovered_terms("job_legacy_compat")
+        self.assertTrue(exp["ok"])
+        self.assertEqual(exp["count"], 2)
+        self.assertTrue(Path(exp["path"]).exists())
+        self.assertIn("秘術A -> 秘术A（主角绝招）", exp["text"])
+        self.assertIn("秘術B -> 秘术B", exp["text"])
+        self.assertEqual(Path(exp["path"]).read_text(encoding="utf-8"), exp["text"])
+
+        # get_external_task_status <= 2 KB red line check
+        snap = self.engine._compact_external_task_snapshot(
+            {
+                "task_id": "t_redline",
+                "project_id": "job_legacy_compat",
+                "execution_mode": "epoch",
+                "effective_lanes": 4,
+                "status": "running",
+                "phase": "translating",
+                "total": 500,
+                "chunk_ids": [str(i) for i in range(500)],
+                "completed": [str(i) for i in range(300)],
+                "failed": {str(i): "err" * 30 for i in range(50)},
+                "running_chunks": [str(i) for i in range(20)],
+                "abnormal_chunk_ids": [str(i) for i in range(40)],
+                "discovered_terms_count": 42,
+            }
+        )
+        self.assertLessEqual(
+            len(json.dumps(snap, ensure_ascii=False).encode("utf-8")),
+            translator_engine.MAX_EXT_TASK_STATUS_BYTES,
+        )
+        self.assertEqual(snap["discovered_terms_count"], 42)
+
+    def test_epoch_multi_lane_lossless_resume_preserves_partitions_rounds_and_warm_handoff(self):
+        src_file = self._make_sample_file("epoch_resume_24.txt", chunks_count=24, chars_per_chunk=260)
+        init_res = self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_ep_resume_3lanes",
+            guide_text="# 规范\n自然流畅口语化。",
+            target_chars=240,
+            max_chars=360,
+        )
+        self.assertEqual(init_res["total_chunks"], 24)
+        self.engine.save_api_config(
+            {
+                "id": "api_resume_main",
+                "name": "Resume Main",
+                "base_url": "https://mock.local/v1",
+                "model": "mock-main",
+                "api_key": "k_resume",
+            }
+        )
+
+        class _Resp:
+            def __init__(self, text: str):
+                self._text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": self._text}}]}).encode("utf-8")
+
+        def _extract_seg_no(text: str) -> int:
+            m = re.search(r"第(\d+)段の会話テストです", text)
+            return int(m.group(1)) if m else 0
+
+        # Run 1: 3 lanes (1..8, 9..16, 17..24), epoch_max_chunks=3.
+        # Each lane completes 3 chunks -> triggers Round 1 summary -> starts 4th chunk (4, 12, 20)
+        # and pauses at barrier so all 3 lanes have a summarized Round 1 + active Round 2.
+        pause_targets = {4, 12, 20}
+        barrier = threading.Barrier(3, timeout=10.0)
+        all_reached_pause = threading.Event()
+        release_pause = threading.Event()
+        run_phase = {"stage": 1}
+        resumed_reqs: List[Dict[str, Any]] = []
+        req_lock = threading.Lock()
+
+        def _fake_open(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            last_user = body["messages"][-1]["content"]
+            if "翻译状态卡" in last_user:
+                # Identify lane by looking at the latest chunk user message right before summary prompt
+                prev_u_txt = body["messages"][-3]["content"] if len(body["messages"]) >= 3 else ""
+                seg = _extract_seg_no(prev_u_txt)
+                lane_no = 1 if seg <= 8 else (2 if seg <= 16 else 3)
+                stage_tag = "R1" if run_phase["stage"] == 1 else "R2"
+                card = (
+                    f"时空与氛围：第{lane_no}路{stage_tag}节点（第{seg}段）测试场景。\n"
+                    f"关系与称呼：LANE{lane_no}_CARD_{stage_tag} 称呼保持一致。\n"
+                    f"临时专词与梗：特詞L{lane_no}_{stage_tag} -> 特词L{lane_no}_{stage_tag}\n"
+                    "关键事件：推进主线对话。"
+                )
+                if run_phase["stage"] == 2:
+                    with req_lock:
+                        resumed_reqs.append(body)
+                return _Resp(card)
+
+            seg = _extract_seg_no(last_user)
+            if run_phase["stage"] == 1 and seg in pause_targets:
+                barrier.wait()
+                all_reached_pause.set()
+                release_pause.wait(timeout=10.0)
+            if run_phase["stage"] == 2:
+                with req_lock:
+                    resumed_reqs.append(body)
+
+            m_src = re.search(r"<source_text>\n(.*?)\n</source_text>", last_user, re.S)
+            src_len = len(m_src.group(1)) if m_src else 200
+            out = f"【角色A】\n「译文第{seg}段测试内容。" + ("剧情自然推进。" * max(10, src_len // 7)) + "」"
+            return _Resp(out)
+
+        paths = self.engine._paths("job_ep_resume_3lanes")
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_open):
+            disp1 = self.engine.start_external_translate(
+                project_id="job_ep_resume_3lanes",
+                scope="pending",
+                api_profile_id="api_resume_main",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=3,
+                epoch_max_chars=50000,
+                epoch_max_lanes=3,
+                timeout_override=10.0,
+            )
+            tid1 = disp1["task_id"]
+            self.assertTrue(all_reached_pause.wait(timeout=10.0))
+            cancel_res = self.engine.cancel_external_task(task_id=tid1)
+            self.assertEqual(cancel_res["status"], "pausing")
+            release_pause.set()
+            st1 = self.engine.wait_external_task(tid1, timeout=15.0)
+            self.assertEqual(st1["status"], "paused")
+
+            cp_paused = json.loads(paths["checkpoint"].read_text(encoding="utf-8"))
+            fw_paused = cp_paused["flywheel"]
+            self.assertEqual(fw_paused["effective_lanes"], 3)
+            self.assertEqual(len(fw_paused["lanes"]), 3)
+            paused_partitions = [list(ln["chunk_ids"]) for ln in fw_paused["lanes"]]
+            paused_ranges = [(ln["start_chunk"], ln["end_chunk"], ln["total_chunks"]) for ln in fw_paused["lanes"]]
+            paused_r1_summaries = []
+            for l_idx, ln in enumerate(fw_paused["lanes"]):
+                self.assertEqual(ln["total_chunks"], 8)
+                self.assertEqual(ln["done_chunks"], 4)
+                self.assertEqual(ln["progress_pct"], 50.0)
+                self.assertGreaterEqual(len(ln["rounds"]), 2)
+                self.assertEqual(ln["rounds"][0]["round"], 1)
+                self.assertEqual(ln["rounds"][0]["status"], "summarized")
+                self.assertIn(f"LANE{l_idx + 1}_CARD_R1", ln["rounds"][0]["summary"])
+                self.assertEqual(ln["rounds"][1]["round"], 2)
+                self.assertEqual(ln["rounds"][1]["status"], "active")
+                paused_r1_summaries.append(ln["rounds"][0]["summary"])
+
+            # Run 2: Resume with only 12 remaining chunks (would downgrade to 1-2 lanes if re-split!)
+            run_phase["stage"] = 2
+            disp2 = self.engine.start_external_translate(
+                project_id="job_ep_resume_3lanes",
+                scope="pending",
+                api_profile_id="api_resume_main",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=3,
+                epoch_max_chars=50000,
+                epoch_max_lanes=3,
+                timeout_override=10.0,
+            )
+            st2 = self.engine.wait_external_task(disp2["task_id"], timeout=15.0)
+            self.assertEqual(st2["status"], "done")
+            self.assertEqual(st2["effective_lanes"], 3)
+
+        # 1. Verify original 3-lane partitions preserved identically and all 24 chunks completed
+        cp_end = json.loads(paths["checkpoint"].read_text(encoding="utf-8"))
+        fw_end = cp_end["flywheel"]
+        self.assertEqual(fw_end["effective_lanes"], 3)
+        self.assertEqual(len(fw_end["lanes"]), 3)
+        for l_idx, ln in enumerate(fw_end["lanes"]):
+            self.assertEqual(ln["chunk_ids"], paused_partitions[l_idx])
+            self.assertEqual((ln["start_chunk"], ln["end_chunk"], ln["total_chunks"]), paused_ranges[l_idx])
+            self.assertEqual(ln["done_chunks"], 8)
+            self.assertEqual(ln["progress_pct"], 100.0)
+            self.assertEqual(ln["status"], "done")
+            # 2. Verify historical Round 1 summary intact and Round 2+ appended monotonically
+            self.assertGreaterEqual(len(ln["rounds"]), 3)
+            self.assertEqual(ln["rounds"][0]["round"], 1)
+            self.assertEqual(ln["rounds"][0]["status"], "summarized")
+            self.assertEqual(ln["rounds"][0]["summary"], paused_r1_summaries[l_idx])
+            round_nums = [r["round"] for r in ln["rounds"]]
+            self.assertEqual(round_nums, list(range(1, len(round_nums) + 1)))
+            self.assertEqual(ln["rounds"][1]["status"], "summarized")
+
+        # 3. Verify resumed translation requests covered strictly the 12 remaining chunks and carried warm handoff + <story_state>
+        resumed_trans = [b for b in resumed_reqs if "翻译状态卡" not in b["messages"][-1]["content"]]
+        resumed_segs = sorted(_extract_seg_no(b["messages"][-1]["content"]) for b in resumed_trans)
+        self.assertEqual(resumed_segs, [5, 6, 7, 8, 13, 14, 15, 16, 21, 22, 23, 24])
+
+        for lane_no, first_seg, prev_seg in ((1, 5, 4), (2, 13, 12), (3, 21, 20)):
+            first_req = next(
+                b for b in resumed_trans if _extract_seg_no(b["messages"][-1]["content"]) == first_seg
+            )
+            # [system, warm_prev_u(with <story_state>), warm_prev_a, current_u]
+            self.assertEqual(len(first_req["messages"]), 4)
+            warm_u = first_req["messages"][1]["content"]
+            warm_a = first_req["messages"][2]["content"]
+            self.assertTrue(warm_u.startswith("<story_state>\n"))
+            self.assertIn(f"LANE{lane_no}_CARD_R1", warm_u)
+            self.assertIn(f"第{prev_seg}段の会話テストです", warm_u)
+            self.assertIn(f"译文第{prev_seg}段测试内容", warm_a)
 
 
 if __name__ == "__main__":

@@ -725,6 +725,52 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         by_src = {e["src"]: e for e in g_full["glossary"]}
         self.assertEqual(by_src["学園"]["info"], "兼容旧字段")
 
+    def test_app_jobs_export_terms_and_schema_guard(self):
+        # Verify export_terms is exposed on app_jobs and zero forbidden schema keys exist
+        tools = self.server.list_tools_payload()
+        self.assertEqual(len(tools), 7)
+
+        def _scan_forbidden(obj):
+            if isinstance(obj, dict):
+                self.assertNotIn("default", obj)
+                self.assertNotIn("additionalProperties", obj)
+                for v in obj.values():
+                    _scan_forbidden(v)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _scan_forbidden(item)
+
+        for t in tools:
+            _scan_forbidden(t.get("inputSchema", {}))
+            if t["name"] == "app_jobs":
+                self.assertIn("export_terms", t["inputSchema"]["properties"]["action"]["enum"])
+
+        self._call(
+            "translate_job_run",
+            {
+                "action": "init_sample",
+                "source_path": str(self.src_file),
+                "project_id": "mcp_terms_job",
+                "guide_text": "# 规范\n自然翻译。",
+            },
+        )
+        paths = self.server.engine._paths("mcp_terms_job")
+        cp = json.loads(paths["checkpoint"].read_text(encoding="utf-8"))
+        cp["discovered_terms"] = [
+            {"src": "ツンデレ", "dst": "傲娇", "info": "角色属性", "lane": 1, "round": 1},
+            {"src": "お兄ちゃん", "dst": "哥哥", "info": "", "lane": 1, "round": 2},
+        ]
+        translator_engine.atomic_write_json(paths["checkpoint"], cp)
+
+        exp_res = self._call("app_jobs", {"action": "export_terms", "project_id": "mcp_terms_job"})
+        self.assertFalse(exp_res.get("isError", False))
+        sc = exp_res["structuredContent"]
+        self.assertTrue(sc["ok"])
+        self.assertEqual(sc["count"], 2)
+        self.assertTrue(Path(sc["path"]).exists())
+        self.assertIn("ツンデレ -> 傲娇（角色属性）", sc["text"])
+        self.assertIn("お兄ちゃん -> 哥哥", sc["text"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

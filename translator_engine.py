@@ -44,12 +44,49 @@ DEFAULT_CHUNKS_PER_VOLUME = 15
 DEFAULT_MIN_HALF_SPLIT_CHARS = 600
 MAX_UNCLOSED_QUOTE_LINES = 30
 MAX_PAYLOAD_BYTES = 32 * 1024  # 32 KB hard guard for MCP LLM tool responses
+MAX_CHUNK_PAGE_TRIM_BYTES = 28 * 1024  # 28 KB trim threshold for chunk_page flywheel payload
 MAX_EXT_TASK_STATUS_BYTES = 2048  # 2 KB hard guard for ext_task polling snapshots
 MAX_EXTERNAL_STYLE_GUIDE_CHARS = 24000
+MAX_STORY_STATE_CHARS = 240
 DEFAULT_EXTERNAL_TIMEOUT_SEC = 120.0
 MIN_EXTERNAL_TIMEOUT_SEC = 15.0
 MAX_EXTERNAL_TIMEOUT_SEC = 600.0
 EXTERNAL_MAX_RETRIES = 3
+
+STORY_STATE_SUMMARY_PROMPT = (
+    "请暂停翻译，结合以上全部已译内容（若有旧的 <story_state> 请在此基础上合并更新，删除已过时细节），"
+    "输出一份严格控制在 150 字以内的「翻译状态卡」，供下一阶段保持上下文一致。\n\n"
+    "要求：\n"
+    "1. 严禁写流水账剧情，只记录直接影响后续翻译用词、语气和称呼的关键信息；\n"
+    "2. 严禁输出任何寒暄、解释或 Markdown 标题，严格按以下 4 行格式输出（某项无变化则写“无”）：\n"
+    "时空与氛围：（当前时间、地点及对话基调）\n"
+    "关系与称呼：（角色间刚变化的关系、称呼/人称切换、敬语或态度转变）\n"
+    "临时专词与梗：（本段新出现且未在词库中的特定译法、昵称或反复出现的梗，格式：原文 -> 译文（简注），多条用“；”分隔）\n"
+    "关键事件：（1 句话概括刚发生的重大转折或当前悬念）"
+)
+
+_STORY_STATE_BLOCK_RE = re.compile(r"^\s*<story_state>.*?</story_state>\s*", re.S)
+_TERM_NONE_VALUES = {
+    "",
+    "无",
+    "暂无",
+    "无变化",
+    "无新增",
+    "なし",
+    "無し",
+    "none",
+    "n/a",
+    "na",
+    "-",
+    "—",
+    "–",
+}
+_TERM_FIELD_HEAD_RE = re.compile(
+    r"^\s*(?:[-•*]\s*)?(?:时空与氛围|关系与称呼|临时专词与梗|关键事件)\s*[：:]"
+)
+_TERM_LINE_RE = re.compile(r"^\s*(?:[-•*]\s*)?临时专词与梗\s*[：:]\s*(.*)$")
+_TERM_SPLIT_PAIR_RE = re.compile(r"\s*(?:->|→|=>|＝|=)\s*")
+_TERM_INFO_TAIL_RE = re.compile(r"^(.*?)\s*(?:（([^（）]+)）|\(([^()]+)\))\s*$")
 
 DEFAULT_LAUNCH_PRESET: Dict[str, Any] = {
     "global_guide_ids": [],
@@ -59,6 +96,261 @@ DEFAULT_LAUNCH_PRESET: Dict[str, Any] = {
     "auto_extract": False,
     "updated_at": 0,
 }
+
+_SCENE_BREAK_LINE_RE = re.compile(
+    r"^(?:={3,}|-{3,}|_{3,}|\*{3,}|★{3,}|☆{3,}|◆{3,}|◇{3,}|■{3,}|□{3,}|━{3,}|─{3,}|～{3,}|~{3,}|#{3,}"
+    r"|(?:\*\s+){2,}\*|(?:-\s+){2,}-|(?:=\s+){2,}=)$"
+)
+_LEADING_MULTI_BLANK_RE = re.compile(r"^(?:[ \t]*\r?\n){2,}")
+
+
+def _is_scene_break_start(text: str) -> bool:
+    """Return True if a chunk starts with consecutive blank lines or a scene-break divider line."""
+    if not text:
+        return False
+    if _LEADING_MULTI_BLANK_RE.match(text):
+        return True
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s:
+            return bool(_SCENE_BREAK_LINE_RE.match(s))
+    return False
+
+
+def _compute_effective_epoch_lanes(
+    work_chunk_count: int,
+    epoch_max_lanes: int = 1,
+    epoch_max_chunks: int = 8,
+) -> int:
+    """Compute effective Epoch flywheel lanes with automatic downgrade for shorter jobs."""
+    max_lanes = max(1, min(4, int(epoch_max_lanes or 1)))
+    per_epoch = max(1, int(epoch_max_chunks or 8))
+    if work_chunk_count <= 0:
+        return 1
+    return min(max_lanes, max(1, int(work_chunk_count) // per_epoch))
+
+
+def _split_epoch_lanes(chunks: List[Any], effective_lanes: int) -> List[List[Any]]:
+    """Split chunks into contiguous ordered slices for multi-lane Epoch execution.
+
+    Adjusts each theoretical cut point within [cut - 1, cut + 1] toward a natural
+    scene-break chunk start when possible, while guaranteeing every lane keeps at
+    least 4 chunks (when len(chunks) >= lanes * 4).
+    """
+    if not chunks:
+        return []
+    n = len(chunks)
+    lanes = max(1, min(int(effective_lanes or 1), n))
+    if lanes <= 1:
+        return [list(chunks)]
+
+    def _chunk_text(item: Any) -> str:
+        if isinstance(item, dict):
+            return str(item.get("source_text") or item.get("text") or "")
+        return ""
+
+    base, rem = divmod(n, lanes)
+    cuts: List[int] = []
+    pos = 0
+    for idx in range(lanes - 1):
+        pos += base + (1 if idx < rem else 0)
+        cuts.append(pos)
+
+    min_sz = 4 if n >= lanes * 4 else 1
+    for i in range(len(cuts)):
+        orig_cut = cuts[i]
+        prev_start = 0 if i == 0 else cuts[i - 1]
+        next_bound = n if i == len(cuts) - 1 else cuts[i + 1]
+        rem_lanes = lanes - (i + 1)
+
+        if _is_scene_break_start(_chunk_text(chunks[orig_cut])):
+            continue
+
+        chosen = orig_cut
+        for cand in (orig_cut - 1, orig_cut + 1):
+            if cand <= prev_start or cand >= next_bound:
+                continue
+            if (cand - prev_start) < min_sz:
+                continue
+            if (next_bound - cand) < min_sz:
+                continue
+            if (n - cand) < rem_lanes * min_sz:
+                continue
+            if _is_scene_break_start(_chunk_text(chunks[cand])):
+                chosen = cand
+                break
+        cuts[i] = chosen
+
+    result: List[List[Any]] = []
+    start = 0
+    for cut in cuts:
+        result.append(list(chunks[start:cut]))
+        start = cut
+    result.append(list(chunks[start:n]))
+    return result
+
+
+def _extract_source_tail_context(
+    source_text: str,
+    max_chars: int = 600,
+    max_lines: int = 25,
+) -> str:
+    """Extract up to max_chars (preferring whole-line boundaries) from the tail of source_text."""
+    if not source_text or max_chars <= 0:
+        return ""
+    lines = [ln for ln in source_text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    selected: List[str] = []
+    total_len = 0
+    for ln in reversed(lines):
+        if len(selected) >= max_lines:
+            break
+        add_len = len(ln) + (1 if selected else 0)
+        if selected and (total_len + add_len) > max_chars:
+            break
+        if not selected and len(ln) > max_chars:
+            selected.append(ln[-max_chars:])
+            total_len = max_chars
+            break
+        selected.append(ln)
+        total_len += add_len
+    selected.reverse()
+    return "\n".join(selected)
+
+
+def _strip_outer_quotes(text: str) -> str:
+    """Strip a single layer of matching Japanese/Chinese/ASCII quotes around a term."""
+    s = str(text or "").strip()
+    pairs = (("「", "」"), ("『", "』"), ("“", "”"), ('"', '"'), ("'", "'"), ("【", "】"), ("《", "》"))
+    while len(s) >= 2:
+        matched = False
+        for left, right in pairs:
+            if s.startswith(left) and s.endswith(right):
+                s = s[len(left) : -len(right)].strip()
+                matched = True
+                break
+        if not matched:
+            break
+    return s
+
+
+def _extract_terms_from_story_state(
+    summary_text: str,
+    existing_terms_set: Optional[Iterable[str]] = None,
+) -> List[Dict[str, str]]:
+    """Extract newly discovered terms from the '临时专词与梗：' section of a story state card.
+
+    Supports separators like '->' / '→' / '=>' / '=', quote-wrapped source terms,
+    parenthetical notes '（简注）' or '(简注)', filters out existing glossary terms,
+    and deduplicates by src.
+    """
+    text = str(summary_text or "").strip()
+    if not text:
+        return []
+
+    existing = {str(x).strip() for x in (existing_terms_set or ()) if str(x).strip()}
+    lines = text.splitlines()
+    captured_parts: List[str] = []
+    in_terms_block = False
+
+    for raw_ln in lines:
+        m = _TERM_LINE_RE.match(raw_ln)
+        if m:
+            in_terms_block = True
+            val = m.group(1).strip()
+            if val:
+                captured_parts.append(val)
+            continue
+        if in_terms_block:
+            if _TERM_FIELD_HEAD_RE.match(raw_ln):
+                break
+            stripped = raw_ln.strip()
+            if stripped:
+                captured_parts.append(stripped)
+
+    if not captured_parts:
+        return []
+
+    raw_block = "\n".join(captured_parts).strip()
+    # Strip wrapping Chinese/ASCII parentheses if the whole placeholder was parenthesized
+    cleaned_whole = raw_block.strip("（）() \t\r\n。.")
+    if cleaned_whole.lower() in _TERM_NONE_VALUES:
+        return []
+
+    raw_items: List[str] = []
+    for chunk in re.split(r"[；;\r\n]+", raw_block):
+        item = chunk.strip()
+        if not item:
+            continue
+        item = re.sub(r"^(?:[-•*·]+|\d+[.、)])\s*", "", item).strip()
+        if not item:
+            continue
+        if item.strip("（）() 。.").lower() in _TERM_NONE_VALUES:
+            continue
+        raw_items.append(item)
+
+    results: List[Dict[str, str]] = []
+    seen_srcs: set = set()
+    for item in raw_items:
+        parts = _TERM_SPLIT_PAIR_RE.split(item, maxsplit=1)
+        if len(parts) != 2:
+            continue
+        src_raw, rhs_raw = parts[0].strip(), parts[1].strip()
+        src = _strip_outer_quotes(src_raw)
+        if not src or src.lower() in _TERM_NONE_VALUES:
+            continue
+
+        info = ""
+        dst_part = rhs_raw
+        m_info = _TERM_INFO_TAIL_RE.match(rhs_raw)
+        if m_info:
+            candidate_dst = m_info.group(1).strip()
+            candidate_info = (m_info.group(2) or m_info.group(3) or "").strip()
+            if candidate_dst:
+                dst_part = candidate_dst
+                info = candidate_info
+
+        dst = _strip_outer_quotes(dst_part)
+        if not dst or dst.lower() in _TERM_NONE_VALUES:
+            continue
+        if src in existing or src in seen_srcs:
+            continue
+        seen_srcs.add(src)
+        results.append({"src": src, "dst": dst, "info": info})
+
+    return results
+
+
+def _inject_story_state_into_user_message(
+    user_msg: Dict[str, str],
+    story_state: str,
+) -> Dict[str, str]:
+    """Prepend <story_state> to the top of a preserved user message without mutating fixed root prefix."""
+    state_clean = str(story_state or "").strip()
+    orig_content = str(user_msg.get("content") or "")
+    stripped_content = _STORY_STATE_BLOCK_RE.sub("", orig_content, count=1)
+    if not state_clean:
+        return {"role": str(user_msg.get("role") or "user"), "content": stripped_content}
+    block = (
+        "<story_state>\n"
+        "以下为前序章节的状态记忆（仅作上下文、称呼与语气参考，严禁翻译、严禁复述、严禁计入输出行数）：\n"
+        f"{state_clean}\n"
+        "</story_state>\n\n"
+    )
+    return {"role": str(user_msg.get("role") or "user"), "content": block + stripped_content}
+
+
+def _is_refusal_text(text: str) -> bool:
+    """Return True if a short model reply matches known refusal patterns."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return True
+    head = cleaned[:300]
+    for pat in _REFUSAL_PATTERNS:
+        if pat.search(head):
+            return True
+    return False
 
 
 def normalize_source_path(raw: Any) -> str:
@@ -1046,6 +1338,7 @@ class TranslatorEngine:
             "checkpoint": d / "checkpoint.json",
             "pilot_preview": d / "pilot_preview.md",
             "exemplar_preview": d / "exemplar_preview.txt",
+            "discovered_terms": d / "discovered_terms.txt",
         }
 
     def _work_dir(self, work_id: str) -> Path:
@@ -3363,8 +3656,12 @@ class TranslatorEngine:
             eff_page = max(1, min(total_pages, int(page or 1)))
             start = (eff_page - 1) * eff_page_size
             page_items = target_items[start : start + eff_page_size]
+            raw_fw = checkpoint.get("flywheel")
+            flywheel_view = self._build_flywheel_view(raw_fw)
+            raw_terms = checkpoint.get("discovered_terms")
+            terms_count = len(raw_terms) if isinstance(raw_terms, list) else 0
 
-            return {
+            payload: Dict[str, Any] = {
                 "project_id": project_id,
                 "display_name": self._resolve_display_name(checkpoint, project_id, chunks_doc),
                 "filter_mode": eff_filter,
@@ -3376,7 +3673,201 @@ class TranslatorEngine:
                 "counts": counts,
                 "exemplar_chunk_id": ex_cid,
                 "active_task": active_task,
+                "flywheel": flywheel_view,
+                "discovered_terms_count": terms_count,
                 "chunks": page_items,
+            }
+            return self._compact_chunk_page_payload(payload)
+
+    @staticmethod
+    def _build_flywheel_view(raw_fw: Any) -> Optional[Dict[str, Any]]:
+        """Build a lightweight UI view of checkpoint['flywheel'] omitting raw chunk_ids lists."""
+        if not isinstance(raw_fw, dict):
+            return None
+        raw_lanes = raw_fw.get("lanes")
+        if not isinstance(raw_lanes, list) or not raw_lanes:
+            return None
+        lanes_out: List[Dict[str, Any]] = []
+        for ln in raw_lanes:
+            if not isinstance(ln, dict):
+                continue
+            rounds_out: List[Dict[str, Any]] = []
+            for rd in ln.get("rounds") or []:
+                if not isinstance(rd, dict):
+                    continue
+                terms_clean: List[Dict[str, str]] = []
+                for tm in rd.get("terms") or []:
+                    if isinstance(tm, dict) and str(tm.get("src") or "").strip():
+                        terms_clean.append(
+                            {
+                                "src": str(tm.get("src") or "").strip(),
+                                "dst": str(tm.get("dst") or "").strip(),
+                                "info": str(tm.get("info") or "").strip(),
+                            }
+                        )
+                rounds_out.append(
+                    {
+                        "round": int(rd.get("round") or 1),
+                        "start_chunk": int(rd.get("start_chunk") or 0),
+                        "end_chunk": int(rd.get("end_chunk") or 0),
+                        "chunk_count": int(rd.get("chunk_count") or 0),
+                        "status": str(rd.get("status") or "active"),
+                        "trigger_reason": str(rd.get("trigger_reason") or "none"),
+                        "summary": str(rd.get("summary") or "")[:MAX_STORY_STATE_CHARS],
+                        "inherited_summary": str(rd.get("inherited_summary") or "")[:MAX_STORY_STATE_CHARS],
+                        "terms": terms_clean,
+                        "error": str(rd.get("error") or "")[:120],
+                    }
+                )
+            lanes_out.append(
+                {
+                    "lane_index": int(ln.get("lane_index") or 0),
+                    "start_chunk": int(ln.get("start_chunk") or 0),
+                    "end_chunk": int(ln.get("end_chunk") or 0),
+                    "total_chunks": int(ln.get("total_chunks") or 0),
+                    "done_chunks": int(ln.get("done_chunks") or 0),
+                    "progress_pct": round(float(ln.get("progress_pct") or 0.0), 1),
+                    "status": str(ln.get("status") or "pending"),
+                    "rounds": rounds_out,
+                }
+            )
+        if not lanes_out:
+            return None
+        return {
+            "execution_mode": str(raw_fw.get("execution_mode") or "epoch"),
+            "effective_lanes": int(raw_fw.get("effective_lanes") or len(lanes_out)),
+            "epoch_max_chunks": int(raw_fw.get("epoch_max_chunks") or 8),
+            "epoch_max_chars": int(raw_fw.get("epoch_max_chars") or 30000),
+            "updated_at": int(raw_fw.get("updated_at") or 0),
+            "lanes": lanes_out,
+        }
+
+    @staticmethod
+    def _compact_chunk_page_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Enforce <= 32 KB hard guard on get_chunk_page() by trimming earliest flywheel round fields if > 28 KB."""
+
+        def _byte_len(obj: Dict[str, Any]) -> int:
+            return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+        if _byte_len(payload) <= MAX_CHUNK_PAGE_TRIM_BYTES:
+            return payload
+
+        fw = payload.get("flywheel")
+        if not isinstance(fw, dict) or not isinstance(fw.get("lanes"), list):
+            return payload
+
+        # Collect rounds ordered from earliest round number across lanes
+        round_refs: List[Tuple[int, int, Dict[str, Any]]] = []
+        for l_idx, ln in enumerate(fw["lanes"]):
+            for rd in ln.get("rounds") or []:
+                round_refs.append((int(rd.get("round") or 0), l_idx, rd))
+        round_refs.sort(key=lambda x: (x[0], x[1]))
+
+        # Stage 1: drop redundant inherited_summary & per-round terms from earliest rounds
+        for _, _, rd in round_refs:
+            if _byte_len(payload) <= MAX_CHUNK_PAGE_TRIM_BYTES:
+                return payload
+            rd["inherited_summary"] = ""
+            rd["terms"] = []
+            rd["error"] = str(rd.get("error") or "")[:40]
+
+        # Stage 2: shorten summary on earliest rounds
+        for _, _, rd in round_refs:
+            if _byte_len(payload) <= MAX_CHUNK_PAGE_TRIM_BYTES:
+                return payload
+            s = str(rd.get("summary") or "")
+            if len(s) > 60:
+                rd["summary"] = s[:60] + "…"
+
+        # Stage 3: clear earliest summaries if still approaching 32 KB
+        for _, _, rd in round_refs:
+            if _byte_len(payload) <= (MAX_PAYLOAD_BYTES - 1024):
+                return payload
+            rd["summary"] = ""
+
+        # Stage 4: cap rounds list length from the front if still over 32 KB
+        if _byte_len(payload) > (MAX_PAYLOAD_BYTES - 512):
+            for ln in fw["lanes"]:
+                rds = ln.get("rounds") or []
+                if len(rds) > 20:
+                    ln["rounds"] = rds[-20:]
+        return payload
+
+    def _collect_existing_glossary_srcs(self, rules: Dict[str, Any]) -> set:
+        """Collect all known glossary src terms from job rules, linked work project, and global style guides."""
+        known: set = set()
+        with self._lock:
+            for g in rules.get("glossary") or []:
+                if isinstance(g, dict):
+                    s = str(g.get("src") or "").strip()
+                    if s:
+                        known.add(s)
+            work_id = str(rules.get("work_project_id") or "").strip()
+            if work_id:
+                try:
+                    wp = self._work_paths(work_id)
+                    if wp["glossary"].exists():
+                        wg = read_json(wp["glossary"], default=[])
+                        items = wg.get("glossary", []) if isinstance(wg, dict) else (wg if isinstance(wg, list) else [])
+                        for g in items:
+                            if isinstance(g, dict):
+                                s = str(g.get("src") or "").strip()
+                                if s:
+                                    known.add(s)
+                except Exception:
+                    pass
+            try:
+                sg_doc = self._load_style_guides_doc()
+                for sg in sg_doc.get("style_guides") or []:
+                    if not isinstance(sg, dict):
+                        continue
+                    for g in sg.get("glossary") or []:
+                        if isinstance(g, dict):
+                            s = str(g.get("src") or "").strip()
+                            if s:
+                                known.add(s)
+            except Exception:
+                pass
+        return known
+
+    def export_discovered_terms(self, project_id: str) -> Dict[str, Any]:
+        """Format and atomically export checkpoint['discovered_terms'] to discovered_terms.txt."""
+        with self._lock:
+            p = self._paths(project_id)
+            chunks_doc, checkpoint, _ = self._load_project_docs(project_id)
+            display_name = self._resolve_display_name(checkpoint, project_id, chunks_doc)
+            raw_terms = checkpoint.get("discovered_terms")
+            terms: List[Dict[str, Any]] = []
+            seen: set = set()
+            if isinstance(raw_terms, list):
+                for item in raw_terms:
+                    if not isinstance(item, dict):
+                        continue
+                    src = str(item.get("src") or "").strip()
+                    dst = str(item.get("dst") or "").strip()
+                    info = str(item.get("info") or "").strip()
+                    if not src or not dst or src in seen:
+                        continue
+                    seen.add(src)
+                    terms.append({"src": src, "dst": dst, "info": info})
+
+            lines = [f"# 新词与梗沉淀 — {display_name}（共 {len(terms)} 条）"]
+            for t in terms:
+                if t["info"]:
+                    lines.append(f"{t['src']} -> {t['dst']}（{t['info']}）")
+                else:
+                    lines.append(f"{t['src']} -> {t['dst']}")
+            text_out = "\n".join(lines) + "\n"
+            out_path = p["discovered_terms"]
+            atomic_write_text(out_path, text_out)
+            return {
+                "ok": True,
+                "project_id": project_id,
+                "display_name": display_name,
+                "count": len(terms),
+                "path": str(out_path),
+                "file_name": out_path.name,
+                "text": text_out,
             }
 
     def get_chunk_detail(self, project_id: str, chunk_id: str) -> Dict[str, Any]:
@@ -4011,8 +4502,9 @@ class TranslatorEngine:
             if prev_is_source_fallback:
                 user_parts.append(
                     "<prev_context_source_only>\n"
-                    "[Previous chunk is still translating. Below are the last lines of the previous source text "
-                    "for continuity reference ONLY — DO NOT translate or repeat them.]\n"
+                    "[仅作前情语境参考，严禁翻译或计入行数 / Previous chunk is not yet translated. "
+                    "Below is the tail of the previous source text for continuity reference ONLY — "
+                    "DO NOT translate, repeat, or count these lines.]\n"
                     f"{prev_context}\n"
                     "</prev_context_source_only>"
                 )
@@ -4033,6 +4525,9 @@ class TranslatorEngine:
         chunk_id: str,
         max_lines: int = 5,
         max_chars: int = 400,
+        source_fallback_max_chars: Optional[int] = None,
+        source_fallback_max_lines: Optional[int] = None,
+        prefer_line_boundary: bool = False,
     ) -> Tuple[str, bool]:
         """Return (prev_tail_snippet, is_source_fallback) using done translation or falling back to source tail."""
         leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
@@ -4052,10 +4547,19 @@ class TranslatorEngine:
                     return snippet, False
                 prev_src = str(prev_leaf.get("source_text") or "")
                 if prev_src.strip():
-                    non_empty = [ln for ln in prev_src.splitlines() if ln.strip()]
-                    snippet = "\n".join(non_empty[-max_lines:])
-                    if len(snippet) > max_chars:
-                        snippet = snippet[-max_chars:]
+                    src_chars = source_fallback_max_chars if source_fallback_max_chars is not None else max_chars
+                    src_lines = source_fallback_max_lines if source_fallback_max_lines is not None else max_lines
+                    if prefer_line_boundary:
+                        snippet = _extract_source_tail_context(
+                            prev_src,
+                            max_chars=src_chars,
+                            max_lines=src_lines,
+                        )
+                    else:
+                        non_empty = [ln for ln in prev_src.splitlines() if ln.strip()]
+                        snippet = "\n".join(non_empty[-src_lines:])
+                        if len(snippet) > src_chars:
+                            snippet = snippet[-src_chars:]
                     return snippet, True
                 return "", False
         return "", False
@@ -4090,6 +4594,9 @@ class TranslatorEngine:
         messages: List[Dict[str, str]],
         timeout_override: Optional[float] = None,
         temperature_override: Optional[float] = None,
+        max_tokens_override: Optional[int] = None,
+        reasoning_effort_override: Optional[str] = None,
+        thinking_override: Optional[Dict[str, Any]] = None,
     ) -> str:
         url = _normalize_chat_url(str(profile.get("base_url") or ""))
         model = str(profile.get("model") or "").strip()
@@ -4117,9 +4624,17 @@ class TranslatorEngine:
             "messages": messages,
             "temperature": temperature,
         }
-        re_val = str(profile.get("reasoning_effort") or "").strip().lower()
-        if re_val in ("none", "low", "medium", "high"):
-            req_body["reasoning_effort"] = re_val
+        if max_tokens_override is not None and int(max_tokens_override) > 0:
+            req_body["max_tokens"] = int(max_tokens_override)
+        if thinking_override is not None:
+            req_body["thinking"] = dict(thinking_override)
+        else:
+            if reasoning_effort_override is not None:
+                re_val = str(reasoning_effort_override or "").strip().lower()
+            else:
+                re_val = str(profile.get("reasoning_effort") or "").strip().lower()
+            if re_val in ("none", "low", "medium", "high"):
+                req_body["reasoning_effort"] = re_val
         payload = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -4145,6 +4660,9 @@ class TranslatorEngine:
         cancel_event: threading.Event,
         timeout_override: Optional[float] = None,
         temperature_override: Optional[float] = None,
+        max_tokens_override: Optional[int] = None,
+        reasoning_effort_override: Optional[str] = None,
+        thinking_override: Optional[Dict[str, Any]] = None,
         max_retries: int = EXTERNAL_MAX_RETRIES,
     ) -> str:
         """Call external completion with exponential backoff on 429/5xx/timeout, interruptible via cancel_event."""
@@ -4158,6 +4676,9 @@ class TranslatorEngine:
                     messages=messages,
                     timeout_override=timeout_override,
                     temperature_override=temperature_override,
+                    max_tokens_override=max_tokens_override,
+                    reasoning_effort_override=reasoning_effort_override,
+                    thinking_override=thinking_override,
                 )
             except urllib.error.HTTPError as exc:
                 retryable = exc.code == 429 or (500 <= exc.code < 600)
@@ -4269,6 +4790,18 @@ class TranslatorEngine:
             },
         ]
 
+        orig_re = str(profile.get("reasoning_effort") or "").strip().lower()
+        is_deepinfra = "deepinfra" in str(profile.get("base_url") or "").lower()
+        if is_deepinfra and orig_re in ("low", "medium", "high"):
+            sel_thinking_override: Optional[Dict[str, Any]] = {
+                "type": "enabled",
+                "budget_tokens": 512,
+            }
+            sel_re_override: Optional[str] = None
+        else:
+            sel_thinking_override = None
+            sel_re_override = "low" if orig_re in ("medium", "high") else None
+
         try:
             raw = self._call_external_completion_with_retry(
                 profile=profile,
@@ -4276,6 +4809,9 @@ class TranslatorEngine:
                 cancel_event=cancel_event,
                 timeout_override=timeout_override,
                 temperature_override=0.0,
+                max_tokens_override=1024,
+                reasoning_effort_override=sel_re_override,
+                thinking_override=sel_thinking_override,
                 max_retries=1,
             )
             cleaned = _clean_external_output(raw)
@@ -4405,6 +4941,7 @@ class TranslatorEngine:
         use_exemplar: Optional[bool] = None,
         epoch_max_chunks: int = 8,
         epoch_max_chars: int = 30000,
+        epoch_max_lanes: int = 1,
     ) -> Dict[str, Any]:
         """Dispatch 4-stage external API auto-translation in a non-blocking background thread."""
         eff_mode = str(execution_mode or "concurrent").strip().lower()
@@ -4414,6 +4951,7 @@ class TranslatorEngine:
         eff_concurrency = 1 if eff_mode == "epoch" else max(1, min(8, int(concurrency or 3)))
         eff_epoch_max_chunks = max(1, int(epoch_max_chunks or 8))
         eff_epoch_max_chars = max(1000, int(epoch_max_chars or 30000))
+        eff_epoch_max_lanes = max(1, min(4, int(epoch_max_lanes or 1)))
 
         explicit_cids = [str(c).strip() for c in (chunk_ids or []) if str(c).strip()]
         if scope is None:
@@ -4454,7 +4992,7 @@ class TranslatorEngine:
                 and str(checkpoint["chunks"][existing_ex_id].get("text") or "").strip()
             )
             if use_exemplar is None:
-                eff_use_exemplar = bool(lead_profile is not None or existing_ex_valid)
+                eff_use_exemplar = True
             else:
                 eff_use_exemplar = bool(use_exemplar)
 
@@ -4487,6 +5025,32 @@ class TranslatorEngine:
                 ]
                 cid_list = pending_leaves[:1] if pending_leaves else ([leaves[0]["chunk_id"]] if leaves else [])
 
+            existing_fw_lane_count = 0
+            if eff_mode == "epoch" and eff_scope not in ("pilot_only", "custom"):
+                raw_old_fw = checkpoint.get("flywheel")
+                if isinstance(raw_old_fw, dict) and isinstance(raw_old_fw.get("lanes"), list):
+                    valid_old_ln = [
+                        ln
+                        for ln in raw_old_fw["lanes"]
+                        if isinstance(ln, dict)
+                        and (
+                            (isinstance(ln.get("chunk_ids"), list) and len(ln["chunk_ids"]) > 0)
+                            or (isinstance(ln.get("chunk_indices"), list) and len(ln["chunk_indices"]) > 0)
+                        )
+                    ]
+                    if valid_old_ln:
+                        existing_fw_lane_count = len(valid_old_ln)
+
+            initial_effective_lanes = (
+                existing_fw_lane_count
+                if existing_fw_lane_count > 0
+                else (
+                    _compute_effective_epoch_lanes(len(cid_list), eff_epoch_max_lanes, eff_epoch_max_chunks)
+                    if eff_mode == "epoch" and eff_scope not in ("pilot_only", "custom")
+                    else 1
+                )
+            )
+
             task_id = f"ext_{int(time.time())}_{uuid.uuid4().hex[:8]}"
             cancel_event = threading.Event()
             task_state: Dict[str, Any] = {
@@ -4496,6 +5060,8 @@ class TranslatorEngine:
                 "lead_api_id": lead_profile["id"] if lead_profile else "",
                 "execution_mode": eff_mode,
                 "concurrency": eff_concurrency,
+                "epoch_max_lanes": eff_epoch_max_lanes,
+                "effective_lanes": initial_effective_lanes,
                 "scope": eff_scope,
                 "chunk_ids": list(cid_list),
                 "total": len(cid_list),
@@ -4505,11 +5071,15 @@ class TranslatorEngine:
                 "failed": {},
                 "running_chunks": [],
                 "exemplar_chunk_id": existing_ex_id if existing_ex_valid else "",
+                "pilot_used_main": False,
                 "abnormal_chunk_ids": [
                     lf["chunk_id"]
                     for lf in leaves
                     if lf["state"].get("status") in ("refused", "blocked", "suspect")
                 ],
+                "discovered_terms_count": len(checkpoint.get("discovered_terms") or [])
+                if isinstance(checkpoint.get("discovered_terms"), list)
+                else 0,
                 "exported_path": "",
                 "last_error": "",
                 "cancel_requested": False,
@@ -4551,19 +5121,23 @@ class TranslatorEngine:
                 exemplar_cid = persisted_ex if has_persisted_ex else ""
 
                 # -----------------------------------------------------------
-                # Stage 1 & 2: Disposable Exemplar Selection + Lead Model Pilot
+                # Stage 1 & 2: Disposable Exemplar Selection + Lead/Main Pilot
                 # -----------------------------------------------------------
-                need_lead_stage12 = (
+                need_pilot_stage12 = (
                     eff_use_exemplar
-                    and lead_profile is not None
                     and eff_scope not in ("abnormal", "custom")
                     and not has_persisted_ex
                     and len(leaves_0) >= 3
                 )
 
-                if need_lead_stage12:
+                if need_pilot_stage12:
                     if cancel_event.is_set():
                         raise self._TaskCancelledError()
+                    pilot_prof = lead_profile if lead_profile is not None else profile
+                    pilot_by = "lead_exemplar" if lead_profile is not None else "main_exemplar"
+                    if lead_profile is None:
+                        with self._lock:
+                            task_state["pilot_used_main"] = True
                     _set_phase("selecting_exemplar")
                     pending_pool = [
                         lf
@@ -4594,7 +5168,7 @@ class TranslatorEngine:
                         _mark_running(cand_cid, True)
                         try:
                             raw_pilot = self._call_external_completion_with_retry(
-                                profile=lead_profile,
+                                profile=pilot_prof,
                                 messages=pilot_msgs,
                                 cancel_event=cancel_event,
                                 timeout_override=timeout_override,
@@ -4608,8 +5182,8 @@ class TranslatorEngine:
                                     chunk_id=cand_cid,
                                     src_text=cand_src,
                                     cleaned_text=cleaned_pilot,
-                                    active_profile=lead_profile,
-                                    translated_by="lead_exemplar",
+                                    active_profile=pilot_prof,
+                                    translated_by=pilot_by,
                                     set_as_exemplar=True,
                                 )
                                 exemplar_cid = cand_cid
@@ -4629,7 +5203,12 @@ class TranslatorEngine:
                             _mark_running(cand_cid, False)
 
                     if not exemplar_cid and pilot_errors:
-                        warn_msg = ("Lead exemplar fallback warning: " + "; ".join(pilot_errors))[:160]
+                        warn_prefix = (
+                            "Lead exemplar fallback warning: "
+                            if lead_profile is not None
+                            else "Main exemplar fallback warning: "
+                        )
+                        warn_msg = (warn_prefix + "; ".join(pilot_errors))[:160]
                         with self._lock:
                             task_state["last_error"] = warn_msg
                             if eff_scope == "pilot_only":
@@ -4642,7 +5221,7 @@ class TranslatorEngine:
                 elif eff_scope == "pilot_only":
                     if cancel_event.is_set():
                         raise self._TaskCancelledError()
-                    if lead_profile is not None and has_persisted_ex:
+                    if has_persisted_ex:
                         # Already has a persisted done exemplar; nothing to redo
                         with self._lock:
                             task_state["exemplar_chunk_id"] = exemplar_cid
@@ -4655,7 +5234,10 @@ class TranslatorEngine:
                         return
                     target_cid = cid_list[0]
                     pilot_prof = lead_profile if lead_profile is not None else profile
-                    pilot_by = "lead_exemplar" if lead_profile is not None else "external"
+                    pilot_by = "lead_exemplar" if lead_profile is not None else "main_exemplar"
+                    if lead_profile is None:
+                        with self._lock:
+                            task_state["pilot_used_main"] = True
                     _set_phase("pilot_exemplar")
                     with self._lock:
                         cd_p, cp_p, _ = self._load_project_docs(project_id)
@@ -4681,7 +5263,7 @@ class TranslatorEngine:
                             cleaned_text=cleaned_p,
                             active_profile=pilot_prof,
                             translated_by=pilot_by,
-                            set_as_exemplar=(lead_profile is not None),
+                            set_as_exemplar=True,
                             write_exemplar_preview=True,
                         )
                     except self._TaskCancelledError:
@@ -4763,19 +5345,395 @@ class TranslatorEngine:
                     finally:
                         _mark_running(cid, False)
 
-                if eff_mode == "epoch":
-                    _set_phase("translating")
-                    epoch_history: List[Tuple[Dict[str, str], Dict[str, str]]] = []
-                    for cid in remaining_ids:
+                track_flywheel = eff_mode == "epoch" and eff_scope not in ("pilot_only", "custom")
+                leaf_index_map: Dict[str, int] = {
+                    lf["chunk_id"]: idx for idx, lf in enumerate(leaves_0, start=1)
+                }
+                leaf_pos_map: Dict[str, int] = {
+                    lf["chunk_id"]: idx for idx, lf in enumerate(leaves_0)
+                }
+                index_to_leaf_cid: Dict[int, str] = {
+                    idx: lf["chunk_id"] for idx, lf in enumerate(leaves_0, start=1)
+                }
+                valid_leaf_set: set = set(leaf_index_map.keys())
+                existing_terms_set: set = self._collect_existing_glossary_srcs(rules_0)
+                with self._lock:
+                    _, cp_terms_0, _ = self._load_project_docs(project_id)
+                    for prev_t in cp_terms_0.get("discovered_terms") or []:
+                        if isinstance(prev_t, dict):
+                            ps = str(prev_t.get("src") or "").strip()
+                            if ps:
+                                existing_terms_set.add(ps)
+
+                def _extract_existing_flywheel_lanes(cp_obj: Dict[str, Any]) -> Optional[List[List[str]]]:
+                    """Extract valid persisted flywheel lane chunk_id partitions if present."""
+                    raw_fw = cp_obj.get("flywheel")
+                    if not isinstance(raw_fw, dict):
+                        return None
+                    raw_lanes = raw_fw.get("lanes")
+                    if not isinstance(raw_lanes, list) or not raw_lanes:
+                        return None
+                    extracted: List[List[str]] = []
+                    has_any_valid = False
+                    for ln in raw_lanes:
+                        if not isinstance(ln, dict):
+                            return None
+                        raw_list = ln.get("chunk_ids")
+                        if not isinstance(raw_list, list) or not raw_list:
+                            raw_list = ln.get("chunk_indices")
+                        if not isinstance(raw_list, list):
+                            return None
+                        lane_cids_clean: List[str] = []
+                        seen_lc: set = set()
+                        for item in raw_list:
+                            cid_cand = ""
+                            if isinstance(item, int) and not isinstance(item, bool):
+                                cid_cand = index_to_leaf_cid.get(item, "")
+                            else:
+                                cid_s = str(item).strip()
+                                if cid_s in valid_leaf_set:
+                                    cid_cand = cid_s
+                                elif cid_s.isdigit():
+                                    cid_cand = index_to_leaf_cid.get(int(cid_s), "")
+                            if cid_cand and cid_cand in valid_leaf_set and cid_cand not in seen_lc:
+                                seen_lc.add(cid_cand)
+                                lane_cids_clean.append(cid_cand)
+                        if lane_cids_clean:
+                            has_any_valid = True
+                        extracted.append(lane_cids_clean)
+                    return extracted if has_any_valid else None
+
+                def _extract_latest_story_state(rounds_list: List[Dict[str, Any]]) -> str:
+                    """Pick latest valid story state: prefer latest summarized.summary, else latest inherited_summary."""
+                    for rd in reversed(rounds_list):
+                        if not isinstance(rd, dict):
+                            continue
+                        if rd.get("status") == "summarized":
+                            s_txt = str(rd.get("summary") or "").strip()
+                            if s_txt:
+                                return s_txt
+                    for rd in reversed(rounds_list):
+                        if not isinstance(rd, dict):
+                            continue
+                        inh_txt = str(rd.get("inherited_summary") or "").strip()
+                        if inh_txt:
+                            return inh_txt
+                    return ""
+
+                def _init_flywheel_lanes(
+                    lane_cid_lists_init: List[List[str]],
+                    resume_existing: bool = False,
+                    tracked_lane_cid_lists: Optional[List[List[str]]] = None,
+                ) -> Dict[int, Dict[str, Any]]:
+                    """Initialize or resume checkpoint['flywheel'] for Epoch mode and return per-lane runtime ctx."""
+                    lane_ctxs: Dict[int, Dict[str, Any]] = {}
+                    if not lane_cid_lists_init:
+                        return lane_ctxs
+                    with self._lock:
+                        p = self._paths(project_id)
+                        cd_fw, cp_fw, _ = self._load_project_docs(project_id)
+                        cp_chunks_fw = cp_fw.get("chunks", {})
+                        old_fw = cp_fw.get("flywheel") if isinstance(cp_fw.get("flywheel"), dict) else None
+                        old_lanes = (
+                            old_fw.get("lanes")
+                            if (old_fw and isinstance(old_fw.get("lanes"), list))
+                            else []
+                        )
+                        lanes_doc: List[Dict[str, Any]] = []
+                        for l_idx, l_cids in enumerate(lane_cid_lists_init):
+                            preserved_rounds: List[Dict[str, Any]] = []
+                            inherited_state = ""
+                            tracked_cids: List[str] = []
+                            initial_epoch_history: List[Tuple[Dict[str, str], Dict[str, str]]] = []
+                            round_num = 1
+                            round_cids: List[str] = []
+                            carried_round_chars = 0
+                            old_lane_status = ""
+
+                            if resume_existing and l_idx < len(old_lanes) and isinstance(old_lanes[l_idx], dict):
+                                old_ln = old_lanes[l_idx]
+                                old_lane_status = str(old_ln.get("status") or "")
+                                for rd in old_ln.get("rounds") or []:
+                                    if isinstance(rd, dict):
+                                        preserved_rounds.append(copy.deepcopy(rd))
+                                inherited_state = _extract_latest_story_state(preserved_rounds)
+
+                                if tracked_lane_cid_lists is not None and l_idx < len(tracked_lane_cid_lists):
+                                    tracked_cids = list(tracked_lane_cid_lists[l_idx])
+                                else:
+                                    old_cids = old_ln.get("chunk_ids")
+                                    if isinstance(old_cids, list):
+                                        seen_tc: set = set()
+                                        for oc in old_cids:
+                                            oc_s = str(oc).strip()
+                                            if oc_s and oc_s not in seen_tc:
+                                                seen_tc.add(oc_s)
+                                                tracked_cids.append(oc_s)
+                                if not tracked_cids:
+                                    tracked_cids = list(l_cids)
+
+                                # Resume active (or interrupted summarizing) tail round seamlessly
+                                if preserved_rounds and preserved_rounds[-1].get("status") in ("active", "summarizing"):
+                                    active_rd = preserved_rounds[-1]
+                                    if l_cids and active_rd.get("status") == "summarizing":
+                                        active_rd["status"] = "active"
+                                    round_num = int(active_rd.get("round") or 1)
+                                    saved_rcids = active_rd.get("chunk_ids")
+                                    if isinstance(saved_rcids, list) and saved_rcids:
+                                        round_cids = [
+                                            str(c).strip()
+                                            for c in saved_rcids
+                                            if str(c).strip() in valid_leaf_set
+                                        ]
+                                    else:
+                                        r_start = int(active_rd.get("start_chunk") or 0)
+                                        r_end = int(active_rd.get("end_chunk") or 0)
+                                        if r_start > 0 and r_end >= r_start:
+                                            round_cids = [
+                                                c
+                                                for c in tracked_cids
+                                                if r_start <= leaf_index_map.get(c, 0) <= r_end
+                                                and cp_chunks_fw.get(c, {}).get("status") in ("done", "done_external")
+                                            ]
+                                else:
+                                    round_num = max(
+                                        (int(r.get("round") or 0) for r in preserved_rounds),
+                                        default=0,
+                                    ) + 1
+                                    round_cids = []
+
+                                # Warm handoff context for this resumed lane's first pending chunk
+                                warm_prev_cid = ""
+                                if l_cids:
+                                    first_cid = l_cids[0]
+                                    first_pos = leaf_pos_map.get(first_cid)
+                                    if first_pos is not None and first_pos > 0:
+                                        prev_cid = leaves_0[first_pos - 1]["chunk_id"]
+                                        prev_entry = cp_chunks_fw.get(prev_cid, {})
+                                        prev_dst = str(prev_entry.get("text") or "")
+                                        if (
+                                            prev_entry.get("status") in ("done", "done_external")
+                                            and prev_dst.strip()
+                                        ):
+                                            prev_src = self._get_chunk_source_text(cd_fw, cp_fw, prev_cid)
+                                            prev_u = self._build_chunk_user_message(prev_src)
+                                            if inherited_state:
+                                                prev_u = _inject_story_state_into_user_message(
+                                                    prev_u, inherited_state
+                                                )
+                                            initial_epoch_history = [
+                                                (prev_u, {"role": "assistant", "content": prev_dst})
+                                            ]
+                                            warm_prev_cid = prev_cid
+
+                                # Accumulate prior round chars excluding warm_prev_cid (already counted in epoch_history)
+                                for rc in round_cids:
+                                    if rc == warm_prev_cid:
+                                        continue
+                                    rc_entry = cp_chunks_fw.get(rc, {})
+                                    rc_dst = str(rc_entry.get("text") or "")
+                                    rc_src = self._get_chunk_source_text(cd_fw, cp_fw, rc)
+                                    carried_round_chars += len(rc_src) + len(rc_dst)
+                            else:
+                                tracked_cids = list(l_cids)
+                                round_num = 1
+                                round_cids = []
+                                carried_round_chars = 0
+
+                            indices = [leaf_index_map.get(c, 0) for c in tracked_cids if leaf_index_map.get(c, 0) > 0]
+                            done_n = sum(
+                                1
+                                for c in tracked_cids
+                                if cp_chunks_fw.get(c, {}).get("status") in ("done", "done_external")
+                            )
+                            total_n = len(tracked_cids)
+                            pct_val = round((done_n * 100.0) / total_n, 1) if total_n > 0 else 0.0
+
+                            if l_cids:
+                                lane_status_init = "running"
+                            elif total_n > 0 and done_n >= total_n:
+                                lane_status_init = "done"
+                            elif old_lane_status:
+                                lane_status_init = old_lane_status
+                            else:
+                                lane_status_init = "done"
+
+                            lanes_doc.append(
+                                {
+                                    "lane_index": l_idx,
+                                    "start_chunk": min(indices) if indices else 0,
+                                    "end_chunk": max(indices) if indices else 0,
+                                    "chunk_ids": tracked_cids,
+                                    "total_chunks": total_n,
+                                    "done_chunks": done_n,
+                                    "progress_pct": pct_val,
+                                    "status": lane_status_init,
+                                    "rounds": preserved_rounds,
+                                }
+                            )
+                            lane_ctxs[l_idx] = {
+                                "epoch_history": initial_epoch_history,
+                                "story_state": inherited_state,
+                                "round_num": round_num,
+                                "round_cids": round_cids,
+                                "carried_round_chars": carried_round_chars,
+                            }
+
+                        if track_flywheel:
+                            cp_fw["flywheel"] = {
+                                "execution_mode": "epoch",
+                                "effective_lanes": len(lanes_doc),
+                                "epoch_max_chunks": eff_epoch_max_chunks,
+                                "epoch_max_chars": eff_epoch_max_chars,
+                                "updated_at": int(time.time()),
+                                "lanes": lanes_doc,
+                            }
+                            if not isinstance(cp_fw.get("discovered_terms"), list):
+                                cp_fw["discovered_terms"] = []
+                            atomic_write_json(p["checkpoint"], cp_fw)
+                    return lane_ctxs
+
+                def _persist_flywheel_update(
+                    lane_index: int,
+                    round_entry: Optional[Dict[str, Any]] = None,
+                    lane_status: Optional[str] = None,
+                    new_terms: Optional[List[Dict[str, str]]] = None,
+                ) -> None:
+                    if not track_flywheel:
+                        return
+                    with self._lock:
+                        p = self._paths(project_id)
+                        _, cp_fw, _ = self._load_project_docs(project_id)
+                        fw = cp_fw.get("flywheel")
+                        if not isinstance(fw, dict):
+                            return
+                        lanes_list = fw.get("lanes")
+                        if not isinstance(lanes_list, list) or lane_index >= len(lanes_list):
+                            return
+                        ln_doc = lanes_list[lane_index]
+                        cp_chunks_fw = cp_fw.get("chunks", {})
+                        tracked_cids = ln_doc.get("chunk_ids") or []
+                        done_n = sum(
+                            1
+                            for c in tracked_cids
+                            if cp_chunks_fw.get(c, {}).get("status") in ("done", "done_external")
+                        )
+                        total_n = max(len(tracked_cids), int(ln_doc.get("total_chunks") or 0))
+                        ln_doc["done_chunks"] = done_n
+                        ln_doc["total_chunks"] = total_n
+                        ln_doc["progress_pct"] = round((done_n * 100.0) / total_n, 1) if total_n > 0 else 0.0
+                        if lane_status is not None:
+                            ln_doc["status"] = lane_status
+                        if round_entry is not None:
+                            rounds_arr = ln_doc.setdefault("rounds", [])
+                            rno = int(round_entry.get("round") or 1)
+                            replaced = False
+                            for idx_r, existing_r in enumerate(rounds_arr):
+                                if isinstance(existing_r, dict) and int(existing_r.get("round") or 0) == rno:
+                                    rounds_arr[idx_r] = round_entry
+                                    replaced = True
+                                    break
+                            if not replaced:
+                                rounds_arr.append(round_entry)
+
+                        if new_terms:
+                            disc_list = cp_fw.setdefault("discovered_terms", [])
+                            if not isinstance(disc_list, list):
+                                disc_list = []
+                                cp_fw["discovered_terms"] = disc_list
+                            disc_seen = {
+                                str(x.get("src") or "").strip()
+                                for x in disc_list
+                                if isinstance(x, dict) and str(x.get("src") or "").strip()
+                            }
+                            rno_for_term = int((round_entry or {}).get("round") or 1)
+                            for tm in new_terms:
+                                t_src = str(tm.get("src") or "").strip()
+                                t_dst = str(tm.get("dst") or "").strip()
+                                t_info = str(tm.get("info") or "").strip()
+                                if t_src and t_dst and t_src not in disc_seen:
+                                    disc_seen.add(t_src)
+                                    disc_list.append(
+                                        {
+                                            "src": t_src,
+                                            "dst": t_dst,
+                                            "info": t_info,
+                                            "lane": lane_index + 1,
+                                            "round": rno_for_term,
+                                        }
+                                    )
+                            task_state["discovered_terms_count"] = len(disc_list)
+
+                        fw["updated_at"] = int(time.time())
+                        atomic_write_json(p["checkpoint"], cp_fw)
+
+                def _make_round_entry(
+                    round_num: int,
+                    round_cids: List[str],
+                    status: str,
+                    trigger_reason: str = "none",
+                    summary: str = "",
+                    inherited_summary: str = "",
+                    terms: Optional[List[Dict[str, str]]] = None,
+                    error: str = "",
+                ) -> Dict[str, Any]:
+                    idxs = [leaf_index_map.get(c, 0) for c in round_cids if leaf_index_map.get(c, 0) > 0]
+                    return {
+                        "round": int(round_num),
+                        "start_chunk": min(idxs) if idxs else 0,
+                        "end_chunk": max(idxs) if idxs else 0,
+                        "chunk_count": len(round_cids),
+                        "chunk_ids": list(round_cids),
+                        "status": status,
+                        "trigger_reason": trigger_reason,
+                        "summary": str(summary or "")[:MAX_STORY_STATE_CHARS],
+                        "inherited_summary": str(inherited_summary or "")[:MAX_STORY_STATE_CHARS],
+                        "terms": list(terms or []),
+                        "error": str(error or "")[:120],
+                    }
+
+                def _run_epoch_lane(
+                    lane_index: int,
+                    lane_cids: List[str],
+                    lane_ctx: Optional[Dict[str, Any]] = None,
+                    has_more_after_batch: bool = False,
+                ) -> Dict[str, Any]:
+                    ctx: Dict[str, Any] = (
+                        lane_ctx
+                        if lane_ctx is not None
+                        else {
+                            "epoch_history": [],
+                            "story_state": "",
+                            "round_num": 1,
+                            "round_cids": [],
+                            "carried_round_chars": 0,
+                        }
+                    )
+                    epoch_history: List[Tuple[Dict[str, str], Dict[str, str]]] = ctx["epoch_history"]
+                    for pos, cid in enumerate(lane_cids):
                         if cancel_event.is_set():
-                            raise self._TaskCancelledError()
+                            _persist_flywheel_update(lane_index, lane_status="paused")
+                            return ctx
                         active_prof = _profile_for_chunk(cid)
+                        is_cold_seam_head = lane_index > 0 and pos == 0 and not epoch_history
                         with self._lock:
                             cd_c, cp_c, _ = self._load_project_docs(project_id)
                             src_text = self._get_chunk_source_text(cd_c, cp_c, cid)
-                            prev_ctx, is_src_fb = self._get_prev_context_with_fallback(
-                                cd_c, cp_c, cid, max_lines=5
-                            )
+                            if is_cold_seam_head:
+                                prev_ctx, is_src_fb = self._get_prev_context_with_fallback(
+                                    cd_c,
+                                    cp_c,
+                                    cid,
+                                    max_lines=5,
+                                    max_chars=400,
+                                    source_fallback_max_chars=600,
+                                    source_fallback_max_lines=25,
+                                    prefer_line_boundary=True,
+                                )
+                            else:
+                                prev_ctx, is_src_fb = self._get_prev_context_with_fallback(
+                                    cd_c, cp_c, cid, max_lines=5
+                                )
                         current_user_msg = self._build_chunk_user_message(src_text, prev_ctx, is_src_fb)
                         req_messages = list(fixed_prefix_messages)
                         for hist_u, hist_a in epoch_history:
@@ -4801,25 +5759,374 @@ class TranslatorEngine:
                                 active_profile=active_prof,
                                 translated_by="external",
                             )
-                            # Anti-poisoning: append ONLY clean done turns to epoch_history
+                            # Anti-poisoning: append ONLY clean done turns to this lane's local epoch_history
                             if ev["status"] == "done":
                                 epoch_history.append(
                                     (current_user_msg, {"role": "assistant", "content": cleaned_out})
                                 )
+                                ctx["round_cids"].append(cid)
                                 hist_chars = sum(
                                     len(u["content"]) + len(a["content"]) for u, a in epoch_history
                                 )
-                                if (
-                                    len(epoch_history) >= eff_epoch_max_chunks
-                                    or hist_chars >= eff_epoch_max_chars
-                                ):
-                                    epoch_history = epoch_history[-1:]
+                                effective_round_chunks = max(len(epoch_history), len(ctx["round_cids"]))
+                                effective_round_chars = hist_chars + int(ctx.get("carried_round_chars") or 0)
+                                reached_chunks = effective_round_chunks >= eff_epoch_max_chunks
+                                reached_chars = effective_round_chars >= eff_epoch_max_chars
+                                has_more_chunks = (pos < len(lane_cids) - 1) or bool(has_more_after_batch)
+
+                                if (reached_chunks or reached_chars) and has_more_chunks:
+                                    trigger_reason = "max_chunks" if reached_chunks else "max_chars"
+                                    if cancel_event.is_set():
+                                        _persist_flywheel_update(
+                                            lane_index,
+                                            round_entry=_make_round_entry(
+                                                ctx["round_num"],
+                                                ctx["round_cids"],
+                                                status="active",
+                                                trigger_reason="none",
+                                                inherited_summary=ctx["story_state"],
+                                            ),
+                                            lane_status="paused",
+                                        )
+                                        return ctx
+
+                                    # Mark summarizing before issuing the lightweight state-card request
+                                    _persist_flywheel_update(
+                                        lane_index,
+                                        round_entry=_make_round_entry(
+                                            ctx["round_num"],
+                                            ctx["round_cids"],
+                                            status="summarizing",
+                                            trigger_reason=trigger_reason,
+                                            inherited_summary=ctx["story_state"],
+                                        ),
+                                        lane_status="running",
+                                    )
+
+                                    # Append summary prompt at tail of hot epoch_history to hit KV cache
+                                    summary_messages = list(fixed_prefix_messages)
+                                    for hist_u, hist_a in epoch_history:
+                                        summary_messages.append(hist_u)
+                                        summary_messages.append(hist_a)
+                                    summary_messages.append(
+                                        {"role": "user", "content": STORY_STATE_SUMMARY_PROMPT}
+                                    )
+
+                                    orig_re = str(active_prof.get("reasoning_effort") or "").strip().lower()
+                                    is_deepinfra = "deepinfra" in str(active_prof.get("base_url") or "").lower()
+                                    if is_deepinfra and orig_re in ("low", "medium", "high"):
+                                        summary_thinking_override: Optional[Dict[str, Any]] = {
+                                            "type": "enabled",
+                                            "budget_tokens": 512,
+                                        }
+                                        summary_re_override: Optional[str] = None
+                                    else:
+                                        summary_thinking_override = None
+                                        summary_re_override = "low" if orig_re in ("medium", "high") else None
+
+                                    try:
+                                        raw_sum = self._call_external_completion_with_retry(
+                                            profile=active_prof,
+                                            messages=summary_messages,
+                                            cancel_event=cancel_event,
+                                            timeout_override=timeout_override,
+                                            temperature_override=0.2,
+                                            max_tokens_override=1024,
+                                            reasoning_effort_override=summary_re_override,
+                                            thinking_override=summary_thinking_override,
+                                            max_retries=1,
+                                        )
+                                        cleaned_sum = _clean_external_output(raw_sum).strip()
+                                        if not cleaned_sum or _is_refusal_text(cleaned_sum):
+                                            raise RuntimeError("Story state summary returned empty or refused.")
+                                        summary_text = cleaned_sum[:MAX_STORY_STATE_CHARS]
+                                        with self._lock:
+                                            extracted_terms = _extract_terms_from_story_state(
+                                                summary_text, existing_terms_set
+                                            )
+                                            for tm in extracted_terms:
+                                                existing_terms_set.add(tm["src"])
+                                        ctx["story_state"] = summary_text
+                                        _persist_flywheel_update(
+                                            lane_index,
+                                            round_entry=_make_round_entry(
+                                                ctx["round_num"],
+                                                ctx["round_cids"],
+                                                status="summarized",
+                                                trigger_reason=trigger_reason,
+                                                summary=summary_text,
+                                                terms=extracted_terms,
+                                                error="",
+                                            ),
+                                            lane_status="running",
+                                            new_terms=extracted_terms,
+                                        )
+                                    except self._TaskCancelledError:
+                                        _persist_flywheel_update(
+                                            lane_index,
+                                            round_entry=_make_round_entry(
+                                                ctx["round_num"],
+                                                ctx["round_cids"],
+                                                status="active",
+                                                trigger_reason="none",
+                                                inherited_summary=ctx["story_state"],
+                                            ),
+                                            lane_status="paused",
+                                        )
+                                        return ctx
+                                    except Exception as sum_exc:
+                                        # Fail-Open: never block or interrupt translation; keep previous story_state
+                                        _persist_flywheel_update(
+                                            lane_index,
+                                            round_entry=_make_round_entry(
+                                                ctx["round_num"],
+                                                ctx["round_cids"],
+                                                status="failed",
+                                                trigger_reason=trigger_reason,
+                                                summary="",
+                                                inherited_summary=ctx["story_state"],
+                                                terms=[],
+                                                error=str(sum_exc)[:120],
+                                            ),
+                                            lane_status="running",
+                                        )
+
+                                    # Reset epoch_history preserving last 1 turn with <story_state> at top of user msg
+                                    last_u, last_a = epoch_history[-1]
+                                    injected_last_u = _inject_story_state_into_user_message(
+                                        last_u, ctx["story_state"]
+                                    )
+                                    epoch_history[:] = [(injected_last_u, last_a)]
+                                    ctx["round_num"] = int(ctx["round_num"]) + 1
+                                    ctx["round_cids"] = []
+                                    ctx["carried_round_chars"] = 0
+                                else:
+                                    _persist_flywheel_update(
+                                        lane_index,
+                                        round_entry=_make_round_entry(
+                                            ctx["round_num"],
+                                            ctx["round_cids"],
+                                            status="active",
+                                            trigger_reason="none",
+                                            inherited_summary=ctx["story_state"],
+                                        ),
+                                        lane_status="running",
+                                    )
                         except self._TaskCancelledError:
-                            raise
+                            _persist_flywheel_update(lane_index, lane_status="paused")
+                            return ctx
                         except Exception as exc:
                             self._record_external_chunk_failure(project_id, task_state, cid, str(exc))
                         finally:
                             _mark_running(cid, False)
+
+                    if not has_more_after_batch:
+                        if cancel_event.is_set():
+                            _persist_flywheel_update(lane_index, lane_status="paused")
+                        else:
+                            tail_round = (
+                                _make_round_entry(
+                                    ctx["round_num"],
+                                    ctx["round_cids"],
+                                    status="tail_no_reset",
+                                    trigger_reason="tail",
+                                    inherited_summary=ctx["story_state"],
+                                )
+                                if ctx["round_cids"]
+                                else None
+                            )
+                            _persist_flywheel_update(
+                                lane_index,
+                                round_entry=tail_round,
+                                lane_status="done",
+                            )
+                    return ctx
+
+                if eff_mode == "epoch":
+                    existing_tracked_lanes: Optional[List[List[str]]] = None
+                    if track_flywheel:
+                        with self._lock:
+                            _, cp_resume_chk, _ = self._load_project_docs(project_id)
+                        existing_tracked_lanes = _extract_existing_flywheel_lanes(cp_resume_chk)
+
+                    if existing_tracked_lanes:
+                        # Lossless resume: strictly preserve original lane partitions and historical rounds
+                        remaining_set = set(remaining_ids)
+                        assigned_set = {c for ln in existing_tracked_lanes for c in ln}
+                        orphan_cids = [c for c in remaining_ids if c not in assigned_set]
+                        if orphan_cids:
+                            # Assign any rare unpartitioned pending chunks into the nearest existing lane by index
+                            for oc in orphan_cids:
+                                o_idx = leaf_index_map.get(oc, 0)
+                                best_l = len(existing_tracked_lanes) - 1
+                                best_dist = float("inf")
+                                for l_i, ln_cids in enumerate(existing_tracked_lanes):
+                                    ln_idxs = [leaf_index_map.get(c, 0) for c in ln_cids if leaf_index_map.get(c, 0) > 0]
+                                    if not ln_idxs:
+                                        continue
+                                    lo, hi = min(ln_idxs), max(ln_idxs)
+                                    if lo <= o_idx <= hi:
+                                        best_l = l_i
+                                        break
+                                    dist = min(abs(o_idx - lo), abs(o_idx - hi))
+                                    if dist < best_dist:
+                                        best_dist = dist
+                                        best_l = l_i
+                                existing_tracked_lanes[best_l].append(oc)
+                                existing_tracked_lanes[best_l].sort(key=lambda c: leaf_index_map.get(c, 0))
+
+                        per_lane_pending_cids: List[List[str]] = [
+                            [c for c in tracked_ln if c in remaining_set]
+                            for tracked_ln in existing_tracked_lanes
+                        ]
+                        total_lanes = len(existing_tracked_lanes)
+                        with self._lock:
+                            task_state["effective_lanes"] = total_lanes
+
+                        lane_ctxs = _init_flywheel_lanes(
+                            per_lane_pending_cids,
+                            resume_existing=True,
+                            tracked_lane_cid_lists=existing_tracked_lanes,
+                        )
+                        active_lane_indices = [
+                            l_idx for l_idx, p_cids in enumerate(per_lane_pending_cids) if p_cids
+                        ]
+                        if not active_lane_indices:
+                            _set_phase("translating")
+                        elif len(active_lane_indices) == 1:
+                            only_idx = active_lane_indices[0]
+                            _set_phase("translating")
+                            _run_epoch_lane(
+                                only_idx,
+                                per_lane_pending_cids[only_idx],
+                                lane_ctx=lane_ctxs.get(only_idx),
+                                has_more_after_batch=False,
+                            )
+                            if cancel_event.is_set():
+                                raise self._TaskCancelledError()
+                        else:
+                            # Serial 1-chunk warmup on the first active lane to populate shared root KV cache
+                            _set_phase("warmup")
+                            first_active_idx = active_lane_indices[0]
+                            first_cids = per_lane_pending_cids[first_active_idx]
+                            first_head = first_cids[0]
+                            first_rest = first_cids[1:]
+                            first_ctx = _run_epoch_lane(
+                                first_active_idx,
+                                [first_head],
+                                lane_ctx=lane_ctxs.get(first_active_idx),
+                                has_more_after_batch=bool(first_rest),
+                            )
+                            if cancel_event.is_set():
+                                raise self._TaskCancelledError()
+
+                            _set_phase("translating")
+                            lane_jobs: List[Tuple[int, List[str], Optional[Dict[str, Any]]]] = []
+                            if first_rest:
+                                lane_jobs.append((first_active_idx, first_rest, first_ctx))
+                            for l_idx in active_lane_indices[1:]:
+                                if per_lane_pending_cids[l_idx]:
+                                    lane_jobs.append(
+                                        (l_idx, per_lane_pending_cids[l_idx], lane_ctxs.get(l_idx))
+                                    )
+
+                            if lane_jobs:
+                                with ThreadPoolExecutor(max_workers=len(lane_jobs)) as executor:
+                                    future_map = {
+                                        executor.submit(_run_epoch_lane, l_idx, l_cids, l_ctx, False): l_idx
+                                        for l_idx, l_cids, l_ctx in lane_jobs
+                                    }
+                                    for fut in as_completed(future_map):
+                                        try:
+                                            fut.result()
+                                        except Exception as exc:
+                                            with self._lock:
+                                                if not task_state["last_error"]:
+                                                    task_state["last_error"] = str(exc)[:160]
+                            if cancel_event.is_set():
+                                raise self._TaskCancelledError()
+                    else:
+                        effective_lanes = (
+                            _compute_effective_epoch_lanes(
+                                len(remaining_ids), eff_epoch_max_lanes, eff_epoch_max_chunks
+                            )
+                            if eff_scope not in ("pilot_only", "custom") and remaining_ids
+                            else 1
+                        )
+                        with self._lock:
+                            task_state["effective_lanes"] = effective_lanes
+
+                        if effective_lanes <= 1 or len(remaining_ids) <= 1:
+                            _set_phase("translating")
+                            lane_ctxs = _init_flywheel_lanes([list(remaining_ids)] if remaining_ids else [])
+                            _run_epoch_lane(0, remaining_ids, lane_ctx=lane_ctxs.get(0), has_more_after_batch=False)
+                            if cancel_event.is_set():
+                                raise self._TaskCancelledError()
+                        else:
+                            with self._lock:
+                                cd_sp, cp_sp, _ = self._load_project_docs(project_id)
+                                lane_items = [
+                                    {
+                                        "chunk_id": cid,
+                                        "source_text": self._get_chunk_source_text(cd_sp, cp_sp, cid),
+                                    }
+                                    for cid in remaining_ids
+                                ]
+                            split_lanes = _split_epoch_lanes(lane_items, effective_lanes)
+                            lane_cid_lists = [
+                                [item["chunk_id"] for item in ln] for ln in split_lanes if ln
+                            ]
+                            actual_lanes = max(1, len(lane_cid_lists))
+                            with self._lock:
+                                task_state["effective_lanes"] = actual_lanes
+
+                            lane_ctxs = _init_flywheel_lanes(lane_cid_lists)
+                            if actual_lanes <= 1:
+                                _set_phase("translating")
+                                _run_epoch_lane(
+                                    0,
+                                    lane_cid_lists[0] if lane_cid_lists else [],
+                                    lane_ctx=lane_ctxs.get(0),
+                                    has_more_after_batch=False,
+                                )
+                                if cancel_event.is_set():
+                                    raise self._TaskCancelledError()
+                            else:
+                                # Serial 1-chunk warmup on lane 0 to populate shared root KV cache
+                                _set_phase("warmup")
+                                lane0_first = lane_cid_lists[0][0]
+                                lane0_rest = lane_cid_lists[0][1:]
+                                lane0_ctx = _run_epoch_lane(
+                                    0,
+                                    [lane0_first],
+                                    lane_ctx=lane_ctxs.get(0),
+                                    has_more_after_batch=bool(lane0_rest),
+                                )
+                                if cancel_event.is_set():
+                                    raise self._TaskCancelledError()
+
+                                _set_phase("translating")
+                                lane_jobs = []
+                                if lane0_rest:
+                                    lane_jobs.append((0, lane0_rest, lane0_ctx))
+                                for l_idx in range(1, actual_lanes):
+                                    if lane_cid_lists[l_idx]:
+                                        lane_jobs.append((l_idx, lane_cid_lists[l_idx], lane_ctxs.get(l_idx)))
+
+                                with ThreadPoolExecutor(max_workers=actual_lanes) as executor:
+                                    future_map = {
+                                        executor.submit(_run_epoch_lane, l_idx, l_cids, l_ctx, False): l_idx
+                                        for l_idx, l_cids, l_ctx in lane_jobs
+                                    }
+                                    for fut in as_completed(future_map):
+                                        try:
+                                            fut.result()
+                                        except Exception as exc:
+                                            with self._lock:
+                                                if not task_state["last_error"]:
+                                                    task_state["last_error"] = str(exc)[:160]
+                                if cancel_event.is_set():
+                                    raise self._TaskCancelledError()
                 else:
                     # Concurrent mode: 1-chunk serial warmup when concurrency > 1 and > 1 chunks
                     pool_ids = list(remaining_ids)
@@ -4913,6 +6220,8 @@ class TranslatorEngine:
             "lead_api_id": lead_profile["id"] if lead_profile else "",
             "execution_mode": eff_mode,
             "concurrency": eff_concurrency,
+            "epoch_max_lanes": eff_epoch_max_lanes,
+            "effective_lanes": initial_effective_lanes,
             "scope": eff_scope,
             "total": len(cid_list),
             "chunk_ids": cid_list[:20],
@@ -4997,6 +6306,7 @@ class TranslatorEngine:
         use_exemplar: Optional[bool] = None,
         epoch_max_chunks: int = 8,
         epoch_max_chars: int = 30000,
+        epoch_max_lanes: int = 1,
         timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         """One-click external API job creation (init_sample + guide injection + start_external_translate) without LLM."""
@@ -5046,6 +6356,7 @@ class TranslatorEngine:
             use_exemplar=use_exemplar,
             epoch_max_chunks=epoch_max_chunks,
             epoch_max_chars=epoch_max_chars,
+            epoch_max_lanes=epoch_max_lanes,
             timeout_override=timeout_override,
         )
         return {
@@ -5063,6 +6374,8 @@ class TranslatorEngine:
             "lead_api_id": task_res.get("lead_api_id", ""),
             "execution_mode": task_res.get("execution_mode", execution_mode),
             "concurrency": int(task_res.get("concurrency", concurrency)),
+            "epoch_max_lanes": int(task_res.get("epoch_max_lanes", max(1, min(4, int(epoch_max_lanes or 1))))),
+            "effective_lanes": int(task_res.get("effective_lanes", 1)),
             "scope": task_res.get("scope", scope),
         }
 
@@ -5082,6 +6395,8 @@ class TranslatorEngine:
             "lead_api_id": str(raw.get("lead_api_id") or ""),
             "execution_mode": str(raw.get("execution_mode") or "concurrent"),
             "concurrency": int(raw.get("concurrency") or 1),
+            "epoch_max_lanes": int(raw.get("epoch_max_lanes") or 1),
+            "effective_lanes": int(raw.get("effective_lanes") or 1),
             "scope": str(raw.get("scope") or "pending"),
             "status": str(raw.get("status") or ""),
             "phase": str(raw.get("phase") or ""),
@@ -5091,6 +6406,8 @@ class TranslatorEngine:
             "in_flight_count": len(running_chunks),
             "running_chunks": running_chunks[:16],
             "exemplar_chunk_id": str(raw.get("exemplar_chunk_id") or ""),
+            "pilot_used_main": bool(raw.get("pilot_used_main")),
+            "discovered_terms_count": int(raw.get("discovered_terms_count") or 0),
             "abnormal_chunk_ids": abnormal_ids,
             "exported_path": str(raw.get("exported_path") or ""),
             "last_error": str(raw.get("last_error") or "")[:160],

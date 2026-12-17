@@ -1279,6 +1279,7 @@ details.card[open] summary { margin-bottom: 8px; }
 .mc-exemplar { background: #3B82F6; }
 .mc-abnormal { background: #EF4444; }
 .mc-edited { box-shadow: inset 0 0 0 2px #065F46; }
+.mc-error { box-shadow: inset 0 0 0 2px #EF4444; }
 @keyframes matrixPulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.45; }
@@ -1603,7 +1604,6 @@ details.card[open] summary { margin-bottom: 8px; }
               </div>
             </div>
             <div id="flywheelLegend" class="matrix-legend">
-              <span class="matrix-legend-item"><span class="legend-dot fw-active"></span>进行中 <strong id="cntFwActive">0</strong></span>
               <span class="matrix-legend-item"><span class="legend-dot fw-summarizing"></span>总结中 <strong id="cntFwSummarizing">0</strong></span>
               <span class="matrix-legend-item"><span class="legend-dot fw-summarized"></span>已总结 <strong id="cntFwSummarized">0</strong></span>
               <span class="matrix-legend-item"><span class="legend-dot fw-failed"></span>失败降级 <strong id="cntFwFailed">0</strong></span>
@@ -2922,21 +2922,16 @@ details.card[open] summary { margin-bottom: 8px; }
 
     const active = getCurrentJobActiveState();
     const allChunks = Array.isArray(d.chunks) ? d.chunks : [];
-    const counts = (state.matrixData && state.matrixData.counts) || null;
-    const pendingCount = counts
-      ? Number(counts.pending || 0)
-      : allChunks.filter(function (c) {
-          return c.status === "pending" || c.status === "retry_pending";
-        }).length;
+    const pendingCount = allChunks.filter(function (c) {
+      return c.status === "pending" || c.status === "retry_pending";
+    }).length;
     const blockedCount = allChunks.filter(function (c) {
       return c.status === "blocked";
     }).length;
     const resumableCount = pendingCount + blockedCount;
-    const abnormalCount = counts
-      ? Number(counts.abnormal || 0)
-      : allChunks.filter(function (c) {
-          return c.status === "suspect" || c.status === "refused" || c.status === "blocked";
-        }).length;
+    const abnormalCount = allChunks.filter(function (c) {
+      return c.status === "suspect" || c.status === "refused" || c.status === "blocked";
+    }).length;
 
     if (stageBadge) {
       if (active.status === "running") {
@@ -3007,6 +3002,10 @@ details.card[open] summary { margin-bottom: 8px; }
 
   function formatMatrixCellStatusText(item) {
     if (item.is_exemplar) return "标杆";
+    if ((item.status === "pending" || item.status === "retry_pending") &&
+        String(item.reason || "").indexOf("External API error:") === 0) {
+      return "待翻(上次报错)";
+    }
     const map = {
       pending: "待翻",
       retry_pending: "待重翻",
@@ -3077,7 +3076,6 @@ details.card[open] summary { margin-bottom: 8px; }
     if (!hasLanes) {
       rightPane.style.display = "none";
       if (forceRender) body.innerHTML = "";
-      if ($("cntFwActive")) $("cntFwActive").textContent = "0";
       if ($("cntFwSummarizing")) $("cntFwSummarizing").textContent = "0";
       if ($("cntFwSummarized")) $("cntFwSummarized").textContent = "0";
       if ($("cntFwFailed")) $("cntFwFailed").textContent = "0";
@@ -3109,7 +3107,6 @@ details.card[open] summary { margin-bottom: 8px; }
     if (btnCopy) btnCopy.disabled = termsCount === 0;
     if (btnExport) btnExport.disabled = termsCount === 0;
 
-    let fwCntActive = 0;
     let fwCntSummarizing = 0;
     let fwCntSummarized = 0;
     let fwCntFailed = 0;
@@ -3121,13 +3118,16 @@ details.card[open] summary { margin-bottom: 8px; }
       const doneN = Number(ln.done_chunks || 0);
       const totalN = Number(ln.total_chunks || 0);
       const pct = totalN > 0 ? Math.min(100, Math.round((doneN * 100) / totalN)) : 0;
-      const rounds = Array.isArray(ln.rounds) ? ln.rounds : [];
-      for (let k = 0; k < rounds.length; k++) {
-        const rst = String((rounds[k] && rounds[k].status) || "active");
+      const rawRounds = Array.isArray(ln.rounds) ? ln.rounds : [];
+      const visibleRounds = rawRounds.filter(function (rd) {
+        const st = String((rd && rd.status) || "");
+        return st === "summarizing" || st === "summarized" || st === "failed";
+      });
+      for (let k = 0; k < visibleRounds.length; k++) {
+        const rst = String((visibleRounds[k] && visibleRounds[k].status) || "");
         if (rst === "summarized") fwCntSummarized++;
         else if (rst === "summarizing") fwCntSummarizing++;
         else if (rst === "failed") fwCntFailed++;
-        else fwCntActive++;
       }
 
       html +=
@@ -3138,21 +3138,18 @@ details.card[open] summary { margin-bottom: 8px; }
           "</div>" +
           '<div class="flywheel-rounds-wrap">';
 
-      if (!rounds.length) {
-        html += '<span class="muted" style="font-size:11px;line-height:18px;">等待首轮推进…</span>';
-      } else {
-        for (let ri = 0; ri < rounds.length; ri += 10) {
-          const rowSlice = rounds.slice(ri, ri + 10);
+      if (visibleRounds.length) {
+        for (let ri = 0; ri < visibleRounds.length; ri += 10) {
+          const rowSlice = visibleRounds.slice(ri, ri + 10);
           html += '<div class="flywheel-round-row">';
           for (let ci = 0; ci < rowSlice.length; ci++) {
             const rd = rowSlice[ci] || {};
             const rNo = Number(rd.round || (ri + ci + 1));
-            const st = String(rd.status || "active");
+            const st = String(rd.status || "summarized");
             const stCls =
               st === "summarized" ? "fw-summarized"
                 : st === "summarizing" ? "fw-summarizing"
-                  : st === "failed" ? "fw-failed"
-                    : "fw-" + (st === "tail_no_reset" ? "tail_no_reset" : "active");
+                  : "fw-failed";
             const gapCls = (ci + 1) % 5 === 0 && ci < rowSlice.length - 1 ? " fw-gap5" : "";
             const rangeTxt = rd.start_chunk && rd.end_chunk ? ("#" + rd.start_chunk + "–#" + rd.end_chunk) : "";
             const tip = [
@@ -3184,7 +3181,74 @@ details.card[open] summary { margin-bottom: 8px; }
 
       html += "</div></div>";
     }
-    if ($("cntFwActive")) $("cntFwActive").textContent = String(fwCntActive);
+
+    const bf = fw.backfill && typeof fw.backfill === "object" ? fw.backfill : null;
+    if (bf && Number(bf.total_chunks || 0) > 0) {
+      const bfTotal = Number(bf.total_chunks || 0);
+      const bfDone = Number(bf.done_chunks || 0);
+      const bfPct = bfTotal > 0 ? Math.min(100, Math.round((bfDone * 100) / bfTotal)) : 0;
+      const bfRoundsRaw = Array.isArray(bf.rounds) ? bf.rounds : [];
+      const bfRounds = bfRoundsRaw.filter(function (rd) {
+        const st = String((rd && rd.status) || "");
+        return st === "summarizing" || st === "summarized" || st === "failed";
+      });
+      for (let bri = 0; bri < bfRounds.length; bri++) {
+        const rst = String((bfRounds[bri] && bfRounds[bri].status) || "");
+        if (rst === "summarizing") fwCntSummarizing++;
+        else if (rst === "summarized") fwCntSummarized++;
+        else if (rst === "failed") fwCntFailed++;
+      }
+
+      html +=
+        '<div class="flywheel-lane-row" style="border-top: 1px dashed var(--border); padding-top: 6px; margin-top: 4px;">' +
+          '<div class="flywheel-lane-meta">' +
+            '<span class="flywheel-lane-name">补洞</span>' +
+            '<span class="flywheel-lane-stat">' + bfPct + "% · " + bfDone + "/" + bfTotal + "</span>" +
+          "</div>" +
+          '<div class="flywheel-rounds-wrap">';
+
+      if (bfRounds.length) {
+        for (let ri = 0; ri < bfRounds.length; ri += 10) {
+          const rowSlice = bfRounds.slice(ri, ri + 10);
+          html += '<div class="flywheel-round-row">';
+          for (let ci = 0; ci < rowSlice.length; ci++) {
+            const rd = rowSlice[ci] || {};
+            const rNo = Number(rd.round || (ri + ci + 1));
+            const st = String(rd.status || "summarized");
+            const stCls =
+              st === "summarized" ? "fw-summarized"
+                : st === "summarizing" ? "fw-summarizing"
+                  : "fw-failed";
+            const gapCls = (ci + 1) % 5 === 0 && ci < rowSlice.length - 1 ? " fw-gap5" : "";
+            const rangeTxt = rd.start_chunk && rd.end_chunk ? ("#" + rd.start_chunk + "–#" + rd.end_chunk) : "";
+            const tip = [
+              "补洞 · 第 " + rNo + " 轮",
+              rangeTxt,
+              (rd.chunk_count || 0) + " 片",
+              formatEpochTriggerLabel(rd, fw)
+            ].filter(Boolean).join(" · ");
+
+            html +=
+              '<button type="button" class="fw-round-cell ' +
+              stCls +
+              gapCls +
+              '" data-lane="-1" data-round="' +
+              rNo +
+              '" title="' +
+              escapeHtml(tip) +
+              '" aria-label="' +
+              escapeHtml(tip) +
+              '">' +
+              escapeHtml(String(rNo)) +
+              "</button>";
+          }
+          html += "</div>";
+        }
+      }
+
+      html += "</div></div>";
+    }
+
     if ($("cntFwSummarizing")) $("cntFwSummarizing").textContent = String(fwCntSummarizing);
     if ($("cntFwSummarized")) $("cntFwSummarized").textContent = String(fwCntSummarized);
     if ($("cntFwFailed")) $("cntFwFailed").textContent = String(fwCntFailed);
@@ -3194,24 +3258,33 @@ details.card[open] summary { margin-bottom: 8px; }
   function openEpochSummaryModal(laneIndex, roundNum) {
     const fw = state.flywheelData;
     if (!fw || !Array.isArray(fw.lanes)) return;
-    let targetLane = null;
-    for (let i = 0; i < fw.lanes.length; i++) {
-      if (Number(fw.lanes[i].lane_index) === Number(laneIndex)) {
-        targetLane = fw.lanes[i];
-        break;
+    const isBackfill = Number(laneIndex) === -1;
+    let targetRounds = null;
+    let laneNo = 0;
+    if (isBackfill) {
+      if (!fw.backfill || !Array.isArray(fw.backfill.rounds)) return;
+      targetRounds = fw.backfill.rounds;
+    } else {
+      let targetLane = null;
+      for (let i = 0; i < fw.lanes.length; i++) {
+        if (Number(fw.lanes[i].lane_index) === Number(laneIndex)) {
+          targetLane = fw.lanes[i];
+          break;
+        }
       }
+      if (!targetLane || !Array.isArray(targetLane.rounds)) return;
+      targetRounds = targetLane.rounds;
+      laneNo = Number(targetLane.lane_index || 0) + 1;
     }
-    if (!targetLane || !Array.isArray(targetLane.rounds)) return;
     let targetRound = null;
-    for (let j = 0; j < targetLane.rounds.length; j++) {
-      if (Number(targetLane.rounds[j].round) === Number(roundNum)) {
-        targetRound = targetLane.rounds[j];
+    for (let j = 0; j < targetRounds.length; j++) {
+      if (Number(targetRounds[j].round) === Number(roundNum)) {
+        targetRound = targetRounds[j];
         break;
       }
     }
     if (!targetRound) return;
 
-    const laneNo = Number(targetLane.lane_index || 0) + 1;
     const rNo = Number(targetRound.round || 1);
     const startC = Number(targetRound.start_chunk || 0);
     const endC = Number(targetRound.end_chunk || 0);
@@ -3219,7 +3292,7 @@ details.card[open] summary { margin-bottom: 8px; }
     const rangeStr = startC > 0 && endC > 0 ? ("#" + startC + "–#" + endC + " · " + cntC + " 片") : (cntC + " 片");
 
     if ($("epochModalTitle")) {
-      $("epochModalTitle").textContent = "飞轮 " + laneNo + " · 第 " + rNo + " 轮（" + rangeStr + "）";
+      $("epochModalTitle").textContent = (isBackfill ? "补洞" : ("飞轮 " + laneNo)) + " · 第 " + rNo + " 轮（" + rangeStr + "）";
     }
 
     const st = String(targetRound.status || "active");
@@ -3420,6 +3493,11 @@ details.card[open] summary { margin-bottom: 8px; }
           colorCls = "mc-done";
         }
         const editedCls = item.manually_edited ? " mc-edited" : "";
+        const apiErrCls =
+          (item.status === "pending" || item.status === "retry_pending") &&
+          String(item.reason || "").indexOf("External API error:") === 0
+            ? " mc-error"
+            : "";
         const gapCls = (c + 1) % 5 === 0 && c < slice.length - 1 ? " matrix-cell-gap5" : "";
 
         const tipParts = ["#" + (item.index || item.chunk_id), formatMatrixCellStatusText(item)];
@@ -3434,6 +3512,7 @@ details.card[open] summary { margin-bottom: 8px; }
           '<button type="button" class="matrix-cell ' +
           colorCls +
           editedCls +
+          apiErrCls +
           gapCls +
           '" data-cid="' +
           escapeHtml(item.chunk_id) +

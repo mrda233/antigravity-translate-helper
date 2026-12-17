@@ -2255,6 +2255,24 @@ class TestExternalAutoTranslateFlywheel(unittest.TestCase):
         self.assertTrue(s2["exported_path"])
         self.assertTrue(Path(s2["exported_path"]).is_file())
 
+        # 6. External API error fallback keeps chunk pending but surfaces it in abnormal filter & counts
+        cp_before_err = translator_engine.read_json(self.engine._paths(pid)["checkpoint"])
+        cp_before_err["chunks"]["1"]["status"] = "pending"
+        cp_before_err["chunks"]["1"]["reason"] = ""
+        translator_engine.atomic_write_json(self.engine._paths(pid)["checkpoint"], cp_before_err)
+        self.engine._record_external_chunk_failure(
+            pid,
+            {"failed": {}},
+            "1",
+            "HTTP 429 rate limit",
+        )
+        cp_err = translator_engine.read_json(self.engine._paths(pid)["checkpoint"])
+        self.assertEqual(cp_err["chunks"]["1"]["status"], "pending")
+        self.assertTrue(cp_err["chunks"]["1"]["reason"].startswith("External API error:"))
+        pg_abn = self.engine.get_chunk_page(pid, filter_mode="abnormal")
+        self.assertEqual(pg_abn["counts"]["abnormal"], 1)
+        self.assertEqual([c["chunk_id"] for c in pg_abn["chunks"]], ["1"])
+
     def test_epoch_effective_lanes_auto_calculation_and_downgrade(self):
         calc = translator_engine._compute_effective_epoch_lanes
         # Default epoch_max_chunks=8 boundary checks
@@ -3494,7 +3512,8 @@ class TestEpochStoryStateAndFlywheel(unittest.TestCase):
                 return json.dumps({"choices": [{"message": {"content": self._text}}]}).encode("utf-8")
 
         def _extract_seg_no(text: str) -> int:
-            m = re.search(r"第(\d+)段の会話テストです", text)
+            src_part = text.split("<source_text>", 1)[-1]
+            m = re.search(r"第(\d+)段の会話テストです", src_part)
             return int(m.group(1)) if m else 0
 
         # Run 1: 3 lanes (1..8, 9..16, 17..24), epoch_max_chunks=3.
@@ -3636,6 +3655,568 @@ class TestEpochStoryStateAndFlywheel(unittest.TestCase):
             self.assertIn(f"LANE{lane_no}_CARD_R1", warm_u)
             self.assertIn(f"第{prev_seg}段の会話テストです", warm_u)
             self.assertIn(f"译文第{prev_seg}段测试内容", warm_a)
+
+    def test_epoch_backfill_anti_cross_talk_big_hole_and_timeline_anti_spoiler(self):
+        self.engine.save_api_config(
+            {
+                "id": "api_bf_main",
+                "name": "Backfill Main",
+                "base_url": "https://mock.local/v1",
+                "model": "mock-main",
+                "api_key": "k_bf",
+            }
+        )
+
+        class _Resp:
+            def __init__(self, text: str):
+                self._text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": self._text}}]}).encode("utf-8")
+
+        def _extract_seg_no(text: str) -> int:
+            src_part = text.split("<source_text>", 1)[-1]
+            m = re.search(r"第(\d+)段の会話テストです", src_part)
+            return int(m.group(1)) if m else 0
+
+        # Scenario 1: Single-run transient skip (#1 ok -> #2 HTTP error -> #3 ok)
+        # Must NOT wipe #1's epoch_history before #3, and must NOT create flywheel["backfill"]
+        src3 = self._make_sample_file("bf_skip_3.txt", chunks_count=3, chars_per_chunk=240)
+        self.engine.init_sample(
+            source_path=str(src3),
+            project_id="job_bf_skip3",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=220,
+            max_chars=360,
+        )
+        skip_reqs: List[Dict[str, Any]] = []
+
+        def _fake_skip(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            skip_reqs.append(body)
+            seg = _extract_seg_no(body["messages"][-1]["content"])
+            if seg == 2:
+                raise RuntimeError("transient 502 on #2")
+            return _Resp(f"【角色A】\n「译文第{seg}段内容。" + ("剧情自然推进。" * 30) + "」")
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_skip):
+            d_skip = self.engine.start_external_translate(
+                project_id="job_bf_skip3",
+                scope="pending",
+                api_profile_id="api_bf_main",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=8,
+                epoch_max_lanes=1,
+            )
+            st_skip = self.engine.wait_external_task(d_skip["task_id"], timeout=10.0)
+        self.assertEqual(st_skip["status"], "done")
+        # Request for #3 must still carry #1's turn in epoch_history: [system, #1_u, #1_a, #3_u]
+        req3 = next(b for b in skip_reqs if _extract_seg_no(b["messages"][-1]["content"]) == 3)
+        self.assertEqual(len(req3["messages"]), 4)
+        self.assertIn("第1段の会話テストです", req3["messages"][1]["content"])
+        cp_skip = translator_engine.read_json(self.engine._paths("job_bf_skip3")["checkpoint"])
+        self.assertNotIn("backfill", cp_skip.get("flywheel") or {})
+
+        # Scenario 2 & 4: 24 chunks across 3 lanes finish with tail_no_reset + timeline anti-spoiler
+        # Then reopen two non-contiguous holes: #4 (index 4, cid "3") and #10 (index 10, cid "9")
+        src24 = self._make_sample_file("bf_holes_24.txt", chunks_count=24, chars_per_chunk=240)
+        self.engine.init_sample(
+            source_path=str(src24),
+            project_id="job_bf_holes24",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=220,
+            max_chars=360,
+        )
+        paths24 = self.engine._paths("job_bf_holes24")
+        cp24 = translator_engine.read_json(paths24["checkpoint"])
+        for i in range(24):
+            cp24["chunks"][str(i)]["status"] = "done"
+            cp24["chunks"][str(i)]["text"] = f"【角色A】\n「原译文第{i + 1}段内容。" + ("剧情推进。" * 30) + "」"
+        # Lane 0 owns cids 0..7 (1-based 1..8) with Round 1 (1..2, end_chunk=2) and Round 2 (3..6, end_chunk=6)
+        # Lane 1 owns cids 8..15 (1-based 9..16) with Round 1 (9..12, end_chunk=12, future relative to #10!)
+        cp24["flywheel"] = {
+            "execution_mode": "epoch",
+            "effective_lanes": 3,
+            "epoch_max_chunks": 8,
+            "epoch_max_chars": 30000,
+            "updated_at": int(time.time()),
+            "lanes": [
+                {
+                    "lane_index": 0,
+                    "start_chunk": 1,
+                    "end_chunk": 8,
+                    "chunk_ids": [str(i) for i in range(0, 8)],
+                    "total_chunks": 8,
+                    "done_chunks": 8,
+                    "progress_pct": 100.0,
+                    "status": "done",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "start_chunk": 1,
+                            "end_chunk": 2,
+                            "chunk_count": 2,
+                            "status": "summarized",
+                            "trigger_reason": "max_chunks",
+                            "summary": "EARLY_CARD_1_2",
+                            "inherited_summary": "",
+                            "terms": [],
+                            "error": "",
+                        },
+                        {
+                            "round": 2,
+                            "start_chunk": 3,
+                            "end_chunk": 6,
+                            "chunk_count": 4,
+                            "status": "summarized",
+                            "trigger_reason": "max_chunks",
+                            "summary": "FUTURE_SPOILER_CARD_3_6",
+                            "inherited_summary": "EARLY_CARD_1_2",
+                            "terms": [],
+                            "error": "",
+                        },
+                        {
+                            "round": 3,
+                            "start_chunk": 7,
+                            "end_chunk": 8,
+                            "chunk_count": 2,
+                            "status": "tail_no_reset",
+                            "trigger_reason": "tail",
+                            "summary": "",
+                            "inherited_summary": "FUTURE_SPOILER_CARD_3_6",
+                            "terms": [],
+                            "error": "",
+                        },
+                    ],
+                },
+                {
+                    "lane_index": 1,
+                    "start_chunk": 9,
+                    "end_chunk": 16,
+                    "chunk_ids": [str(i) for i in range(8, 16)],
+                    "total_chunks": 8,
+                    "done_chunks": 8,
+                    "progress_pct": 100.0,
+                    "status": "done",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "start_chunk": 9,
+                            "end_chunk": 12,
+                            "chunk_count": 4,
+                            "status": "summarized",
+                            "trigger_reason": "max_chunks",
+                            "summary": "FUTURE_LANE1_SPOILER_9_12",
+                            "inherited_summary": "",
+                            "terms": [],
+                            "error": "",
+                        },
+                        {
+                            "round": 2,
+                            "start_chunk": 13,
+                            "end_chunk": 16,
+                            "chunk_count": 4,
+                            "status": "tail_no_reset",
+                            "trigger_reason": "tail",
+                            "summary": "",
+                            "inherited_summary": "FUTURE_LANE1_SPOILER_9_12",
+                            "terms": [],
+                            "error": "",
+                        },
+                    ],
+                },
+                {
+                    "lane_index": 2,
+                    "start_chunk": 17,
+                    "end_chunk": 24,
+                    "chunk_ids": [str(i) for i in range(16, 24)],
+                    "total_chunks": 8,
+                    "done_chunks": 8,
+                    "progress_pct": 100.0,
+                    "status": "done",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "start_chunk": 17,
+                            "end_chunk": 24,
+                            "chunk_count": 8,
+                            "status": "tail_no_reset",
+                            "trigger_reason": "tail",
+                            "summary": "",
+                            "inherited_summary": "",
+                            "terms": [],
+                            "error": "",
+                        }
+                    ],
+                },
+            ],
+        }
+        # Reopen #4 (cid "3") in lane 0 and #10 (cid "9") in lane 1; also test jump within same lane (#4 -> #7)
+        cp24["chunks"]["3"]["status"] = "pending"
+        cp24["chunks"]["3"]["text"] = ""
+        cp24["chunks"]["6"]["status"] = "pending"
+        cp24["chunks"]["6"]["text"] = ""
+        cp24["chunks"]["9"]["status"] = "pending"
+        cp24["chunks"]["9"]["text"] = ""
+        translator_engine.atomic_write_json(paths24["checkpoint"], cp24)
+
+        orig_lane_rounds_24 = [copy.deepcopy(ln["rounds"]) for ln in cp24["flywheel"]["lanes"]]
+        bf_reqs: List[Dict[str, Any]] = []
+
+        def _fake_bf_small(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            bf_reqs.append(body)
+            seg = _extract_seg_no(body["messages"][-1]["content"])
+            return _Resp(f"【角色A】\n「补洞译文第{seg}段内容。" + ("剧情自然推进。" * 30) + "」")
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_bf_small):
+            d_bf1 = self.engine.start_external_translate(
+                project_id="job_bf_holes24",
+                scope="pending",
+                api_profile_id="api_bf_main",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=8,
+                epoch_max_lanes=3,
+            )
+            st_bf1 = self.engine.wait_external_task(d_bf1["task_id"], timeout=10.0)
+        self.assertEqual(st_bf1["status"], "done")
+
+        # Anti-cross-talk: #4's request loads #3 + EARLY_CARD_1_2 (NOT FUTURE_SPOILER_CARD_3_6!)
+        req_s4 = next(b for b in bf_reqs if _extract_seg_no(b["messages"][-1]["content"]) == 4)
+        self.assertEqual(len(req_s4["messages"]), 4)
+        self.assertIn("第3段の会話テストです", req_s4["messages"][1]["content"])
+        self.assertIn("EARLY_CARD_1_2", req_s4["messages"][1]["content"])
+        self.assertNotIn("FUTURE_SPOILER_CARD_3_6", req_s4["messages"][1]["content"])
+
+        # Same-lane jump #4 -> #7: #7's request must reset and load adjacent #6 + FUTURE_SPOILER_CARD_3_6 (NOT #4!)
+        req_s7 = next(b for b in bf_reqs if _extract_seg_no(b["messages"][-1]["content"]) == 7)
+        self.assertEqual(len(req_s7["messages"]), 4)
+        self.assertIn("第6段の会話テストです", req_s7["messages"][1]["content"])
+        self.assertNotIn("第4段の会話テストです", req_s7["messages"][1]["content"])
+        self.assertIn("FUTURE_SPOILER_CARD_3_6", req_s7["messages"][1]["content"])
+
+        # #10 in lane 1: its end_chunk 12 >= 10 is future, so no spoiler card injected; warm handoff loads #9
+        req_s10 = next(b for b in bf_reqs if _extract_seg_no(b["messages"][-1]["content"]) == 10)
+        self.assertEqual(len(req_s10["messages"]), 4)
+        self.assertIn("第9段の会話テストです", req_s10["messages"][1]["content"])
+        self.assertNotIn("FUTURE_LANE1_SPOILER_9_12", req_s10["messages"][1]["content"])
+
+        cp24_end = translator_engine.read_json(paths24["checkpoint"])
+        # Original lane rounds untouched; backfill tracked 3 holes with 0 rounds
+        self.assertEqual([ln["rounds"] for ln in cp24_end["flywheel"]["lanes"]], orig_lane_rounds_24)
+        bf_obj = cp24_end["flywheel"]["backfill"]
+        self.assertEqual(bf_obj["total_chunks"], 3)
+        self.assertEqual(bf_obj["done_chunks"], 3)
+        self.assertEqual(bf_obj["progress_pct"], 100.0)
+        self.assertEqual(bf_obj["status"], "done")
+        self.assertEqual(bf_obj["rounds"], [])
+
+        # Scenario 3: Contiguous big hole (10 contiguous holes in lane 0 with epoch_max_chunks=8)
+        # Triggers summary into flywheel["backfill"]["rounds"] while keeping original lane rounds clean
+        src14 = self._make_sample_file("bf_bighole_14.txt", chunks_count=14, chars_per_chunk=240)
+        self.engine.init_sample(
+            source_path=str(src14),
+            project_id="job_bf_bighole14",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=220,
+            max_chars=360,
+        )
+        paths14 = self.engine._paths("job_bf_bighole14")
+        cp14 = translator_engine.read_json(paths14["checkpoint"])
+        for i in range(14):
+            if 2 <= i <= 11:
+                cp14["chunks"][str(i)]["status"] = "pending"
+                cp14["chunks"][str(i)]["text"] = ""
+            else:
+                cp14["chunks"][str(i)]["status"] = "done"
+                cp14["chunks"][str(i)]["text"] = f"【角色A】\n「已有译文第{i + 1}段。" + ("剧情推进。" * 30) + "」"
+        cp14["flywheel"] = {
+            "execution_mode": "epoch",
+            "effective_lanes": 1,
+            "epoch_max_chunks": 8,
+            "epoch_max_chars": 30000,
+            "updated_at": int(time.time()),
+            "lanes": [
+                {
+                    "lane_index": 0,
+                    "start_chunk": 1,
+                    "end_chunk": 14,
+                    "chunk_ids": [str(i) for i in range(14)],
+                    "total_chunks": 14,
+                    "done_chunks": 4,
+                    "progress_pct": 28.6,
+                    "status": "done",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "start_chunk": 1,
+                            "end_chunk": 2,
+                            "chunk_count": 2,
+                            "status": "summarized",
+                            "trigger_reason": "max_chunks",
+                            "summary": "INIT_CARD_1_2",
+                            "inherited_summary": "",
+                            "terms": [],
+                            "error": "",
+                        },
+                        {
+                            "round": 2,
+                            "start_chunk": 13,
+                            "end_chunk": 14,
+                            "chunk_count": 2,
+                            "status": "tail_no_reset",
+                            "trigger_reason": "tail",
+                            "summary": "",
+                            "inherited_summary": "INIT_CARD_1_2",
+                            "terms": [],
+                            "error": "",
+                        },
+                    ],
+                }
+            ],
+        }
+        translator_engine.atomic_write_json(paths14["checkpoint"], cp14)
+        orig_rounds_14 = copy.deepcopy(cp14["flywheel"]["lanes"][0]["rounds"])
+
+        def _fake_bf_big(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            last_u = body["messages"][-1]["content"]
+            if "翻译状态卡" in last_u:
+                return _Resp(
+                    "时空与氛围：大洞补翻阶段。\n"
+                    "关系与称呼：角色A称呼不变。\n"
+                    "临时专词与梗：大洞詞 -> 大洞词\n"
+                    "关键事件：完成连续补洞总结。"
+                )
+            seg = _extract_seg_no(last_u)
+            return _Resp(f"【角色A】\n「大洞补翻第{seg}段。" + ("剧情自然推进。" * 30) + "」")
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_bf_big):
+            d_big = self.engine.start_external_translate(
+                project_id="job_bf_bighole14",
+                scope="pending",
+                api_profile_id="api_bf_main",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=8,
+                epoch_max_lanes=1,
+            )
+            st_big = self.engine.wait_external_task(d_big["task_id"], timeout=10.0)
+        self.assertEqual(st_big["status"], "done")
+
+        cp14_end = translator_engine.read_json(paths14["checkpoint"])
+        self.assertEqual(cp14_end["flywheel"]["lanes"][0]["rounds"], orig_rounds_14)
+        bf14 = cp14_end["flywheel"]["backfill"]
+        self.assertEqual(bf14["total_chunks"], 10)
+        self.assertEqual(bf14["done_chunks"], 10)
+        self.assertEqual(bf14["status"], "done")
+        self.assertEqual(len(bf14["rounds"]), 1)
+        self.assertEqual(bf14["rounds"][0]["status"], "summarized")
+        self.assertIn("完成连续补洞总结", bf14["rounds"][0]["summary"])
+
+        pg14 = self.engine.get_chunk_page("job_bf_bighole14")
+        self.assertIsNotNone(pg14["flywheel"].get("backfill"))
+        self.assertEqual(pg14["flywheel"]["backfill"]["total_chunks"], 10)
+        self.assertEqual(len(pg14["flywheel"]["backfill"]["rounds"]), 1)
+        self.assertLessEqual(
+            len(json.dumps(pg14, ensure_ascii=False).encode("utf-8")),
+            translator_engine.MAX_PAYLOAD_BYTES,
+        )
+
+    def test_epoch_paused_lane_hole_vs_trailing_errors_backfill_detection(self):
+        self.engine.save_api_config(
+            {
+                "id": "api_bf_detect",
+                "name": "Backfill Detect Main",
+                "base_url": "https://mock.local/v1",
+                "model": "mock-main",
+                "api_key": "k_bfd",
+            }
+        )
+
+        class _Resp:
+            def __init__(self, text: str):
+                self._text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": self._text}}]}).encode("utf-8")
+
+        def _extract_seg_no(text: str) -> int:
+            src_part = text.split("<source_text>", 1)[-1]
+            m = re.search(r"第(\d+)段の会話テストです", src_part)
+            return int(m.group(1)) if m else 0
+
+        def _fake_open(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            last_u = body["messages"][-1]["content"]
+            if "翻译状态卡" in last_u:
+                return _Resp(
+                    "时空与氛围：测试阶段。\n"
+                    "关系与称呼：角色A称呼一致。\n"
+                    "临时专词与梗：无\n"
+                    "关键事件：完成总结。"
+                )
+            seg = _extract_seg_no(last_u)
+            return _Resp(f"【角色A】\n「续翻译文第{seg}段。" + ("剧情自然推进。" * 30) + "」")
+
+        # Case A: paused lane with #01-#07 done, #08-#17 error-pending, #18 done -> true hole -> backfill
+        src_a = self._make_sample_file("bf_paused_hole_18.txt", chunks_count=18, chars_per_chunk=240)
+        self.engine.init_sample(
+            source_path=str(src_a),
+            project_id="job_paused_hole_18",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=220,
+            max_chars=360,
+        )
+        paths_a = self.engine._paths("job_paused_hole_18")
+        cp_a = translator_engine.read_json(paths_a["checkpoint"])
+        for i in range(18):
+            if 7 <= i <= 16:
+                cp_a["chunks"][str(i)]["status"] = "pending"
+                cp_a["chunks"][str(i)]["text"] = ""
+                cp_a["chunks"][str(i)]["reason"] = "External API error: simulated hole"
+            else:
+                cp_a["chunks"][str(i)]["status"] = "done"
+                cp_a["chunks"][str(i)]["text"] = f"【角色A】\n「已有译文第{i + 1}段。" + ("剧情推进。" * 30) + "」"
+        cp_a["flywheel"] = {
+            "execution_mode": "epoch",
+            "effective_lanes": 1,
+            "epoch_max_chunks": 8,
+            "epoch_max_chars": 30000,
+            "updated_at": int(time.time()),
+            "lanes": [
+                {
+                    "lane_index": 0,
+                    "start_chunk": 1,
+                    "end_chunk": 18,
+                    "chunk_ids": [str(i) for i in range(18)],
+                    "total_chunks": 18,
+                    "done_chunks": 8,
+                    "progress_pct": 44.4,
+                    "status": "paused",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "start_chunk": 1,
+                            "end_chunk": 7,
+                            "chunk_count": 7,
+                            "status": "active",
+                            "trigger_reason": "none",
+                            "summary": "",
+                            "inherited_summary": "",
+                            "terms": [],
+                            "error": "",
+                        }
+                    ],
+                }
+            ],
+        }
+        translator_engine.atomic_write_json(paths_a["checkpoint"], cp_a)
+        orig_rounds_a = copy.deepcopy(cp_a["flywheel"]["lanes"][0]["rounds"])
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_open):
+            da = self.engine.start_external_translate(
+                project_id="job_paused_hole_18",
+                scope="pending",
+                api_profile_id="api_bf_detect",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=8,
+                epoch_max_lanes=1,
+            )
+            sta = self.engine.wait_external_task(da["task_id"], timeout=10.0)
+        self.assertEqual(sta["status"], "done")
+        cp_a_end = translator_engine.read_json(paths_a["checkpoint"])
+        self.assertEqual(cp_a_end["flywheel"]["lanes"][0]["rounds"], orig_rounds_a)
+        self.assertIn("backfill", cp_a_end["flywheel"])
+        self.assertEqual(cp_a_end["flywheel"]["backfill"]["total_chunks"], 10)
+        self.assertEqual(len(cp_a_end["flywheel"]["backfill"]["rounds"]), 1)
+        self.assertEqual(cp_a_end["flywheel"]["backfill"]["rounds"][0]["status"], "summarized")
+
+        # Case B: paused lane with #01-#07 done, #08-#18 all error-pending (no done after) -> normal main flywheel
+        src_b = self._make_sample_file("bf_paused_tail_18.txt", chunks_count=18, chars_per_chunk=240)
+        self.engine.init_sample(
+            source_path=str(src_b),
+            project_id="job_paused_tail_18",
+            guide_text="# 规范\n自然翻译。",
+            target_chars=220,
+            max_chars=360,
+        )
+        paths_b = self.engine._paths("job_paused_tail_18")
+        cp_b = translator_engine.read_json(paths_b["checkpoint"])
+        for i in range(18):
+            if i >= 7:
+                cp_b["chunks"][str(i)]["status"] = "pending"
+                cp_b["chunks"][str(i)]["text"] = ""
+                cp_b["chunks"][str(i)]["reason"] = "External API error: simulated trailing"
+            else:
+                cp_b["chunks"][str(i)]["status"] = "done"
+                cp_b["chunks"][str(i)]["text"] = f"【角色A】\n「已有译文第{i + 1}段。" + ("剧情推进。" * 30) + "」"
+        cp_b["flywheel"] = {
+            "execution_mode": "epoch",
+            "effective_lanes": 1,
+            "epoch_max_chunks": 8,
+            "epoch_max_chars": 30000,
+            "updated_at": int(time.time()),
+            "lanes": [
+                {
+                    "lane_index": 0,
+                    "start_chunk": 1,
+                    "end_chunk": 18,
+                    "chunk_ids": [str(i) for i in range(18)],
+                    "total_chunks": 18,
+                    "done_chunks": 7,
+                    "progress_pct": 38.9,
+                    "status": "paused",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "start_chunk": 1,
+                            "end_chunk": 7,
+                            "chunk_count": 7,
+                            "status": "active",
+                            "trigger_reason": "none",
+                            "summary": "",
+                            "inherited_summary": "",
+                            "terms": [],
+                            "error": "",
+                        }
+                    ],
+                }
+            ],
+        }
+        translator_engine.atomic_write_json(paths_b["checkpoint"], cp_b)
+
+        with mock.patch.object(translator_engine, "_open_url", side_effect=_fake_open):
+            db = self.engine.start_external_translate(
+                project_id="job_paused_tail_18",
+                scope="pending",
+                api_profile_id="api_bf_detect",
+                execution_mode="epoch",
+                use_exemplar=False,
+                epoch_max_chunks=8,
+                epoch_max_lanes=1,
+            )
+            stb = self.engine.wait_external_task(db["task_id"], timeout=10.0)
+        self.assertEqual(stb["status"], "done")
+        cp_b_end = translator_engine.read_json(paths_b["checkpoint"])
+        self.assertNotIn("backfill", cp_b_end["flywheel"])
+        rounds_b = cp_b_end["flywheel"]["lanes"][0]["rounds"]
+        self.assertEqual([r["status"] for r in rounds_b], ["summarized", "summarized", "tail_no_reset"])
 
 
 if __name__ == "__main__":

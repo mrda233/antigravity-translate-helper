@@ -3621,12 +3621,18 @@ class TranslatorEngine:
                 is_ex = bool(ex_cid and cid == ex_cid)
                 is_running = cid in running_set or raw_status == "in_progress"
                 eff_status = "running" if is_running else raw_status
+                reason_str = str(st.get("reason") or "")
+                is_api_err_pending = (
+                    not is_running
+                    and raw_status in ("pending", "retry_pending")
+                    and reason_str.startswith("External API error:")
+                )
 
                 if is_running:
                     counts["running"] += 1
                 elif raw_status in ("done", "done_external"):
                     counts["done"] += 1
-                elif raw_status in ("suspect", "refused", "blocked"):
+                elif raw_status in ("suspect", "refused", "blocked") or is_api_err_pending:
                     counts["abnormal"] += 1
                 else:
                     counts["pending"] += 1
@@ -3642,10 +3648,10 @@ class TranslatorEngine:
                     "is_exemplar": is_ex,
                     "manually_edited": bool(st.get("manually_edited", False)),
                     "len_ratio": float(st.get("len_ratio") or 0.0),
-                    "reason": str(st.get("reason") or "")[:80],
+                    "reason": reason_str[:80],
                 }
                 all_items.append(item)
-                if raw_status in ("suspect", "refused", "blocked"):
+                if raw_status in ("suspect", "refused", "blocked") or is_api_err_pending:
                     abnormal_items.append(item)
 
             target_items = abnormal_items if eff_filter == "abnormal" else all_items
@@ -3680,6 +3686,45 @@ class TranslatorEngine:
             return self._compact_chunk_page_payload(payload)
 
     @staticmethod
+    def _clean_round_views(
+        raw_rounds: Any,
+        allowed_statuses: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
+        """Clean and sanitize flywheel round entries for lightweight UI payloads."""
+        rounds_out: List[Dict[str, Any]] = []
+        for rd in raw_rounds or []:
+            if not isinstance(rd, dict):
+                continue
+            st = str(rd.get("status") or "active")
+            if allowed_statuses is not None and st not in allowed_statuses:
+                continue
+            terms_clean: List[Dict[str, str]] = []
+            for tm in rd.get("terms") or []:
+                if isinstance(tm, dict) and str(tm.get("src") or "").strip():
+                    terms_clean.append(
+                        {
+                            "src": str(tm.get("src") or "").strip(),
+                            "dst": str(tm.get("dst") or "").strip(),
+                            "info": str(tm.get("info") or "").strip(),
+                        }
+                    )
+            rounds_out.append(
+                {
+                    "round": int(rd.get("round") or 1),
+                    "start_chunk": int(rd.get("start_chunk") or 0),
+                    "end_chunk": int(rd.get("end_chunk") or 0),
+                    "chunk_count": int(rd.get("chunk_count") or 0),
+                    "status": st,
+                    "trigger_reason": str(rd.get("trigger_reason") or "none"),
+                    "summary": str(rd.get("summary") or "")[:MAX_STORY_STATE_CHARS],
+                    "inherited_summary": str(rd.get("inherited_summary") or "")[:MAX_STORY_STATE_CHARS],
+                    "terms": terms_clean,
+                    "error": str(rd.get("error") or "")[:120],
+                }
+            )
+        return rounds_out
+
+    @staticmethod
     def _build_flywheel_view(raw_fw: Any) -> Optional[Dict[str, Any]]:
         """Build a lightweight UI view of checkpoint['flywheel'] omitting raw chunk_ids lists."""
         if not isinstance(raw_fw, dict):
@@ -3691,34 +3736,7 @@ class TranslatorEngine:
         for ln in raw_lanes:
             if not isinstance(ln, dict):
                 continue
-            rounds_out: List[Dict[str, Any]] = []
-            for rd in ln.get("rounds") or []:
-                if not isinstance(rd, dict):
-                    continue
-                terms_clean: List[Dict[str, str]] = []
-                for tm in rd.get("terms") or []:
-                    if isinstance(tm, dict) and str(tm.get("src") or "").strip():
-                        terms_clean.append(
-                            {
-                                "src": str(tm.get("src") or "").strip(),
-                                "dst": str(tm.get("dst") or "").strip(),
-                                "info": str(tm.get("info") or "").strip(),
-                            }
-                        )
-                rounds_out.append(
-                    {
-                        "round": int(rd.get("round") or 1),
-                        "start_chunk": int(rd.get("start_chunk") or 0),
-                        "end_chunk": int(rd.get("end_chunk") or 0),
-                        "chunk_count": int(rd.get("chunk_count") or 0),
-                        "status": str(rd.get("status") or "active"),
-                        "trigger_reason": str(rd.get("trigger_reason") or "none"),
-                        "summary": str(rd.get("summary") or "")[:MAX_STORY_STATE_CHARS],
-                        "inherited_summary": str(rd.get("inherited_summary") or "")[:MAX_STORY_STATE_CHARS],
-                        "terms": terms_clean,
-                        "error": str(rd.get("error") or "")[:120],
-                    }
-                )
+            rounds_out = TranslatorEngine._clean_round_views(ln.get("rounds"))
             lanes_out.append(
                 {
                     "lane_index": int(ln.get("lane_index") or 0),
@@ -3733,7 +3751,7 @@ class TranslatorEngine:
             )
         if not lanes_out:
             return None
-        return {
+        view: Dict[str, Any] = {
             "execution_mode": str(raw_fw.get("execution_mode") or "epoch"),
             "effective_lanes": int(raw_fw.get("effective_lanes") or len(lanes_out)),
             "epoch_max_chunks": int(raw_fw.get("epoch_max_chunks") or 8),
@@ -3741,6 +3759,19 @@ class TranslatorEngine:
             "updated_at": int(raw_fw.get("updated_at") or 0),
             "lanes": lanes_out,
         }
+        raw_bf = raw_fw.get("backfill")
+        if isinstance(raw_bf, dict) and int(raw_bf.get("total_chunks") or 0) > 0:
+            view["backfill"] = {
+                "total_chunks": int(raw_bf.get("total_chunks") or 0),
+                "done_chunks": int(raw_bf.get("done_chunks") or 0),
+                "progress_pct": round(float(raw_bf.get("progress_pct") or 0.0), 1),
+                "status": str(raw_bf.get("status") or "running"),
+                "rounds": TranslatorEngine._clean_round_views(
+                    raw_bf.get("rounds"),
+                    allowed_statuses={"summarizing", "summarized", "failed"},
+                ),
+            }
+        return view
 
     @staticmethod
     def _compact_chunk_page_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -3756,11 +3787,15 @@ class TranslatorEngine:
         if not isinstance(fw, dict) or not isinstance(fw.get("lanes"), list):
             return payload
 
-        # Collect rounds ordered from earliest round number across lanes
+        # Collect rounds ordered from earliest round number across lanes and optional backfill
         round_refs: List[Tuple[int, int, Dict[str, Any]]] = []
         for l_idx, ln in enumerate(fw["lanes"]):
             for rd in ln.get("rounds") or []:
                 round_refs.append((int(rd.get("round") or 0), l_idx, rd))
+        bf_view = fw.get("backfill")
+        if isinstance(bf_view, dict) and isinstance(bf_view.get("rounds"), list):
+            for rd in bf_view["rounds"]:
+                round_refs.append((int(rd.get("round") or 0), len(fw["lanes"]), rd))
         round_refs.sort(key=lambda x: (x[0], x[1]))
 
         # Stage 1: drop redundant inherited_summary & per-round terms from earliest rounds
@@ -3791,6 +3826,10 @@ class TranslatorEngine:
                 rds = ln.get("rounds") or []
                 if len(rds) > 20:
                     ln["rounds"] = rds[-20:]
+            if isinstance(bf_view, dict) and isinstance(bf_view.get("rounds"), list):
+                bf_rds = bf_view["rounds"]
+                if len(bf_rds) > 20:
+                    bf_view["rounds"] = bf_rds[-20:]
         return payload
 
     def _collect_existing_glossary_srcs(self, rules: Dict[str, Any]) -> set:
@@ -5420,6 +5459,21 @@ class TranslatorEngine:
                             return inh_txt
                     return ""
 
+                def _extract_story_state_before(rounds_list: List[Dict[str, Any]], target_idx: int) -> str:
+                    """Pick latest summarized story state whose end_chunk precedes target_idx (anti-spoiler)."""
+                    if target_idx <= 0:
+                        return _extract_latest_story_state(rounds_list)
+                    for rd in reversed(rounds_list):
+                        if not isinstance(rd, dict):
+                            continue
+                        if rd.get("status") == "summarized":
+                            end_c = int(rd.get("end_chunk") or 0)
+                            if 0 < end_c < target_idx:
+                                s_txt = str(rd.get("summary") or "").strip()
+                                if s_txt:
+                                    return s_txt
+                    return ""
+
                 def _init_flywheel_lanes(
                     lane_cid_lists_init: List[List[str]],
                     resume_existing: bool = False,
@@ -5440,6 +5494,7 @@ class TranslatorEngine:
                             else []
                         )
                         lanes_doc: List[Dict[str, Any]] = []
+                        new_bf_cids: List[str] = []
                         for l_idx, l_cids in enumerate(lane_cid_lists_init):
                             preserved_rounds: List[Dict[str, Any]] = []
                             inherited_state = ""
@@ -5449,6 +5504,8 @@ class TranslatorEngine:
                             round_cids: List[str] = []
                             carried_round_chars = 0
                             old_lane_status = ""
+                            is_backfill = False
+                            last_done_pos: Optional[int] = None
 
                             if resume_existing and l_idx < len(old_lanes) and isinstance(old_lanes[l_idx], dict):
                                 old_ln = old_lanes[l_idx]
@@ -5456,7 +5513,6 @@ class TranslatorEngine:
                                 for rd in old_ln.get("rounds") or []:
                                     if isinstance(rd, dict):
                                         preserved_rounds.append(copy.deepcopy(rd))
-                                inherited_state = _extract_latest_story_state(preserved_rounds)
 
                                 if tracked_lane_cid_lists is not None and l_idx < len(tracked_lane_cid_lists):
                                     tracked_cids = list(tracked_lane_cid_lists[l_idx])
@@ -5472,35 +5528,77 @@ class TranslatorEngine:
                                 if not tracked_cids:
                                     tracked_cids = list(l_cids)
 
-                                # Resume active (or interrupted summarizing) tail round seamlessly
-                                if preserved_rounds and preserved_rounds[-1].get("status") in ("active", "summarizing"):
-                                    active_rd = preserved_rounds[-1]
-                                    if l_cids and active_rd.get("status") == "summarizing":
-                                        active_rd["status"] = "active"
-                                    round_num = int(active_rd.get("round") or 1)
-                                    saved_rcids = active_rd.get("chunk_ids")
-                                    if isinstance(saved_rcids, list) and saved_rcids:
-                                        round_cids = [
-                                            str(c).strip()
-                                            for c in saved_rcids
-                                            if str(c).strip() in valid_leaf_set
-                                        ]
-                                    else:
-                                        r_start = int(active_rd.get("start_chunk") or 0)
-                                        r_end = int(active_rd.get("end_chunk") or 0)
-                                        if r_start > 0 and r_end >= r_start:
-                                            round_cids = [
-                                                c
-                                                for c in tracked_cids
-                                                if r_start <= leaf_index_map.get(c, 0) <= r_end
-                                                and cp_chunks_fw.get(c, {}).get("status") in ("done", "done_external")
-                                            ]
-                                else:
-                                    round_num = max(
-                                        (int(r.get("round") or 0) for r in preserved_rounds),
-                                        default=0,
-                                    ) + 1
+                                max_recorded_end = max(
+                                    (int(r.get("end_chunk") or 0) for r in preserved_rounds),
+                                    default=0,
+                                )
+                                max_pending_idx = max(
+                                    (leaf_index_map.get(c, 0) for c in l_cids),
+                                    default=0,
+                                )
+                                max_done_idx = max(
+                                    (
+                                        leaf_index_map.get(c, 0)
+                                        for c in tracked_cids
+                                        if c != exemplar_cid
+                                        and cp_chunks_fw.get(c, {}).get("status") in ("done", "done_external")
+                                    ),
+                                    default=0,
+                                )
+                                is_backfill = bool(
+                                    l_cids
+                                    and (
+                                        (max_done_idx > 0 and max_pending_idx < max_done_idx)
+                                        or (
+                                            preserved_rounds
+                                            and (
+                                                preserved_rounds[-1].get("status") == "tail_no_reset"
+                                                or (max_recorded_end > 0 and max_pending_idx <= max_recorded_end)
+                                            )
+                                        )
+                                    )
+                                )
+
+                                if is_backfill:
+                                    round_num = 1
                                     round_cids = []
+                                    carried_round_chars = 0
+                                    inherited_state = _extract_story_state_before(
+                                        preserved_rounds,
+                                        leaf_index_map.get(l_cids[0], 0),
+                                    )
+                                    new_bf_cids.extend(l_cids)
+                                else:
+                                    inherited_state = _extract_latest_story_state(preserved_rounds)
+                                    # Resume active (or interrupted summarizing) tail round seamlessly
+                                    if preserved_rounds and preserved_rounds[-1].get("status") in ("active", "summarizing"):
+                                        active_rd = preserved_rounds[-1]
+                                        if l_cids and active_rd.get("status") == "summarizing":
+                                            active_rd["status"] = "active"
+                                        round_num = int(active_rd.get("round") or 1)
+                                        saved_rcids = active_rd.get("chunk_ids")
+                                        if isinstance(saved_rcids, list) and saved_rcids:
+                                            round_cids = [
+                                                str(c).strip()
+                                                for c in saved_rcids
+                                                if str(c).strip() in valid_leaf_set
+                                            ]
+                                        else:
+                                            r_start = int(active_rd.get("start_chunk") or 0)
+                                            r_end = int(active_rd.get("end_chunk") or 0)
+                                            if r_start > 0 and r_end >= r_start:
+                                                round_cids = [
+                                                    c
+                                                    for c in tracked_cids
+                                                    if r_start <= leaf_index_map.get(c, 0) <= r_end
+                                                    and cp_chunks_fw.get(c, {}).get("status") in ("done", "done_external")
+                                                ]
+                                    else:
+                                        round_num = max(
+                                            (int(r.get("round") or 0) for r in preserved_rounds),
+                                            default=0,
+                                        ) + 1
+                                        round_cids = []
 
                                 # Warm handoff context for this resumed lane's first pending chunk
                                 warm_prev_cid = ""
@@ -5525,15 +5623,17 @@ class TranslatorEngine:
                                                 (prev_u, {"role": "assistant", "content": prev_dst})
                                             ]
                                             warm_prev_cid = prev_cid
+                                            last_done_pos = leaf_pos_map.get(warm_prev_cid)
 
                                 # Accumulate prior round chars excluding warm_prev_cid (already counted in epoch_history)
-                                for rc in round_cids:
-                                    if rc == warm_prev_cid:
-                                        continue
-                                    rc_entry = cp_chunks_fw.get(rc, {})
-                                    rc_dst = str(rc_entry.get("text") or "")
-                                    rc_src = self._get_chunk_source_text(cd_fw, cp_fw, rc)
-                                    carried_round_chars += len(rc_src) + len(rc_dst)
+                                if not is_backfill:
+                                    for rc in round_cids:
+                                        if rc == warm_prev_cid:
+                                            continue
+                                        rc_entry = cp_chunks_fw.get(rc, {})
+                                        rc_dst = str(rc_entry.get("text") or "")
+                                        rc_src = self._get_chunk_source_text(cd_fw, cp_fw, rc)
+                                        carried_round_chars += len(rc_src) + len(rc_dst)
                             else:
                                 tracked_cids = list(l_cids)
                                 round_num = 1
@@ -5577,10 +5677,13 @@ class TranslatorEngine:
                                 "round_num": round_num,
                                 "round_cids": round_cids,
                                 "carried_round_chars": carried_round_chars,
+                                "is_backfill": is_backfill,
+                                "preserved_rounds": preserved_rounds,
+                                "last_done_pos": last_done_pos,
                             }
 
                         if track_flywheel:
-                            cp_fw["flywheel"] = {
+                            new_fw_doc: Dict[str, Any] = {
                                 "execution_mode": "epoch",
                                 "effective_lanes": len(lanes_doc),
                                 "epoch_max_chunks": eff_epoch_max_chunks,
@@ -5588,6 +5691,38 @@ class TranslatorEngine:
                                 "updated_at": int(time.time()),
                                 "lanes": lanes_doc,
                             }
+                            old_bf = old_fw.get("backfill") if (old_fw and isinstance(old_fw.get("backfill"), dict)) else None
+                            if new_bf_cids:
+                                merged_bf_cids: List[str] = []
+                                seen_bf: set = set()
+                                for bc in (old_bf.get("chunk_ids") or []) if old_bf else []:
+                                    bc_s = str(bc).strip()
+                                    if bc_s and bc_s not in seen_bf:
+                                        seen_bf.add(bc_s)
+                                        merged_bf_cids.append(bc_s)
+                                for bc in new_bf_cids:
+                                    if bc not in seen_bf:
+                                        seen_bf.add(bc)
+                                        merged_bf_cids.append(bc)
+                                bf_done_n = sum(
+                                    1
+                                    for c in merged_bf_cids
+                                    if cp_chunks_fw.get(c, {}).get("status") in ("done", "done_external")
+                                )
+                                bf_total_n = len(merged_bf_cids)
+                                bf_pct = round((bf_done_n * 100.0) / bf_total_n, 1) if bf_total_n > 0 else 0.0
+                                new_fw_doc["backfill"] = {
+                                    "chunk_ids": merged_bf_cids,
+                                    "total_chunks": bf_total_n,
+                                    "done_chunks": bf_done_n,
+                                    "progress_pct": bf_pct,
+                                    "status": "running",
+                                    "rounds": copy.deepcopy(old_bf.get("rounds") or []) if old_bf else [],
+                                }
+                            elif old_bf is not None:
+                                new_fw_doc["backfill"] = copy.deepcopy(old_bf)
+
+                            cp_fw["flywheel"] = new_fw_doc
                             if not isinstance(cp_fw.get("discovered_terms"), list):
                                 cp_fw["discovered_terms"] = []
                             atomic_write_json(p["checkpoint"], cp_fw)
@@ -5598,6 +5733,9 @@ class TranslatorEngine:
                     round_entry: Optional[Dict[str, Any]] = None,
                     lane_status: Optional[str] = None,
                     new_terms: Optional[List[Dict[str, str]]] = None,
+                    is_backfill: bool = False,
+                    backfill_round_entry: Optional[Dict[str, Any]] = None,
+                    backfill_status: Optional[str] = None,
                 ) -> None:
                     if not track_flywheel:
                         return
@@ -5624,7 +5762,7 @@ class TranslatorEngine:
                         ln_doc["progress_pct"] = round((done_n * 100.0) / total_n, 1) if total_n > 0 else 0.0
                         if lane_status is not None:
                             ln_doc["status"] = lane_status
-                        if round_entry is not None:
+                        if not is_backfill and round_entry is not None:
                             rounds_arr = ln_doc.setdefault("rounds", [])
                             rno = int(round_entry.get("round") or 1)
                             replaced = False
@@ -5636,6 +5774,34 @@ class TranslatorEngine:
                             if not replaced:
                                 rounds_arr.append(round_entry)
 
+                        bf_doc = fw.get("backfill")
+                        if isinstance(bf_doc, dict):
+                            bf_cids = bf_doc.get("chunk_ids") or []
+                            bf_done = sum(
+                                1
+                                for c in bf_cids
+                                if cp_chunks_fw.get(c, {}).get("status") in ("done", "done_external")
+                            )
+                            bf_total = max(len(bf_cids), int(bf_doc.get("total_chunks") or 0))
+                            bf_doc["done_chunks"] = bf_done
+                            bf_doc["total_chunks"] = bf_total
+                            bf_doc["progress_pct"] = round((bf_done * 100.0) / bf_total, 1) if bf_total > 0 else 0.0
+                            if bf_total > 0 and bf_done >= bf_total:
+                                bf_doc["status"] = "done"
+                            elif backfill_status is not None:
+                                bf_doc["status"] = backfill_status
+                            if backfill_round_entry is not None:
+                                bf_rounds_arr = bf_doc.setdefault("rounds", [])
+                                bf_rno = int(backfill_round_entry.get("round") or 1)
+                                bf_replaced = False
+                                for idx_br, existing_br in enumerate(bf_rounds_arr):
+                                    if isinstance(existing_br, dict) and int(existing_br.get("round") or 0) == bf_rno:
+                                        bf_rounds_arr[idx_br] = backfill_round_entry
+                                        bf_replaced = True
+                                        break
+                                if not bf_replaced:
+                                    bf_rounds_arr.append(backfill_round_entry)
+
                         if new_terms:
                             disc_list = cp_fw.setdefault("discovered_terms", [])
                             if not isinstance(disc_list, list):
@@ -5646,7 +5812,7 @@ class TranslatorEngine:
                                 for x in disc_list
                                 if isinstance(x, dict) and str(x.get("src") or "").strip()
                             }
-                            rno_for_term = int((round_entry or {}).get("round") or 1)
+                            rno_for_term = int(((round_entry if not is_backfill else backfill_round_entry) or {}).get("round") or 1)
                             for tm in new_terms:
                                 t_src = str(tm.get("src") or "").strip()
                                 t_dst = str(tm.get("dst") or "").strip()
@@ -5707,13 +5873,61 @@ class TranslatorEngine:
                             "round_num": 1,
                             "round_cids": [],
                             "carried_round_chars": 0,
+                            "is_backfill": False,
+                            "preserved_rounds": [],
+                            "last_done_pos": None,
                         }
                     )
+                    is_bf = bool(ctx.get("is_backfill"))
                     epoch_history: List[Tuple[Dict[str, str], Dict[str, str]]] = ctx["epoch_history"]
                     for pos, cid in enumerate(lane_cids):
                         if cancel_event.is_set():
-                            _persist_flywheel_update(lane_index, lane_status="paused")
+                            _persist_flywheel_update(
+                                lane_index,
+                                lane_status="paused",
+                                is_backfill=is_bf,
+                                backfill_status="paused" if is_bf else None,
+                            )
                             return ctx
+
+                        cur_pos = leaf_pos_map.get(cid)
+                        last_done_pos = ctx.get("last_done_pos")
+                        if (
+                            last_done_pos is not None
+                            and cur_pos is not None
+                            and cur_pos > last_done_pos + 1
+                            and cur_pos > 0
+                        ):
+                            prev_cid_j = leaves_0[cur_pos - 1]["chunk_id"]
+                            with self._lock:
+                                cd_j, cp_j, _ = self._load_project_docs(project_id)
+                                prev_entry_j = cp_j.get("chunks", {}).get(prev_cid_j, {})
+                                prev_dst_j = str(prev_entry_j.get("text") or "")
+                                prev_done_j = (
+                                    prev_entry_j.get("status") in ("done", "done_external")
+                                    and bool(prev_dst_j.strip())
+                                )
+                                prev_src_j = (
+                                    self._get_chunk_source_text(cd_j, cp_j, prev_cid_j)
+                                    if prev_done_j
+                                    else ""
+                                )
+                            if prev_done_j:
+                                epoch_history[:] = []
+                                ctx["round_cids"] = []
+                                ctx["carried_round_chars"] = 0
+                                prev_u_j = self._build_chunk_user_message(prev_src_j)
+                                state_before = _extract_story_state_before(
+                                    ctx.get("preserved_rounds") or [],
+                                    leaf_index_map.get(cid, 0),
+                                )
+                                ctx["story_state"] = state_before
+                                if state_before:
+                                    prev_u_j = _inject_story_state_into_user_message(prev_u_j, state_before)
+                                epoch_history.append(
+                                    (prev_u_j, {"role": "assistant", "content": prev_dst_j})
+                                )
+
                         active_prof = _profile_for_chunk(cid)
                         is_cold_seam_head = lane_index > 0 and pos == 0 and not epoch_history
                         with self._lock:
@@ -5761,6 +5975,7 @@ class TranslatorEngine:
                             )
                             # Anti-poisoning: append ONLY clean done turns to this lane's local epoch_history
                             if ev["status"] == "done":
+                                ctx["last_done_pos"] = cur_pos
                                 epoch_history.append(
                                     (current_user_msg, {"role": "assistant", "content": cleaned_out})
                                 )
@@ -5773,35 +5988,76 @@ class TranslatorEngine:
                                 reached_chunks = effective_round_chunks >= eff_epoch_max_chunks
                                 reached_chars = effective_round_chars >= eff_epoch_max_chars
                                 has_more_chunks = (pos < len(lane_cids) - 1) or bool(has_more_after_batch)
+                                next_is_contiguous = True
+                                if pos + 1 < len(lane_cids):
+                                    next_pos = leaf_pos_map.get(lane_cids[pos + 1])
+                                    if next_pos is None or cur_pos is None or next_pos != cur_pos + 1:
+                                        next_is_contiguous = False
 
-                                if (reached_chunks or reached_chars) and has_more_chunks:
+                                if (reached_chunks or reached_chars) and has_more_chunks and next_is_contiguous:
                                     trigger_reason = "max_chunks" if reached_chunks else "max_chars"
                                     if cancel_event.is_set():
+                                        if is_bf:
+                                            _persist_flywheel_update(
+                                                lane_index,
+                                                lane_status="paused",
+                                                is_backfill=True,
+                                                backfill_status="paused",
+                                            )
+                                        else:
+                                            _persist_flywheel_update(
+                                                lane_index,
+                                                round_entry=_make_round_entry(
+                                                    ctx["round_num"],
+                                                    ctx["round_cids"],
+                                                    status="active",
+                                                    trigger_reason="none",
+                                                    inherited_summary=ctx["story_state"],
+                                                ),
+                                                lane_status="paused",
+                                            )
+                                        return ctx
+
+                                    if is_bf:
+                                        with self._lock:
+                                            _, cp_bf_r, _ = self._load_project_docs(project_id)
+                                            existing_bf_rds = (
+                                                (cp_bf_r.get("flywheel") or {}).get("backfill") or {}
+                                            ).get("rounds") or []
+                                            bf_rno = (
+                                                max(
+                                                    (int(r.get("round") or 0) for r in existing_bf_rds if isinstance(r, dict)),
+                                                    default=0,
+                                                )
+                                                + 1
+                                            )
+                                        _persist_flywheel_update(
+                                            lane_index,
+                                            lane_status="running",
+                                            is_backfill=True,
+                                            backfill_round_entry=_make_round_entry(
+                                                bf_rno,
+                                                ctx["round_cids"],
+                                                status="summarizing",
+                                                trigger_reason=trigger_reason,
+                                                inherited_summary=ctx["story_state"],
+                                            ),
+                                            backfill_status="running",
+                                        )
+                                    else:
+                                        bf_rno = 0
+                                        # Mark summarizing before issuing the lightweight state-card request
                                         _persist_flywheel_update(
                                             lane_index,
                                             round_entry=_make_round_entry(
                                                 ctx["round_num"],
                                                 ctx["round_cids"],
-                                                status="active",
-                                                trigger_reason="none",
+                                                status="summarizing",
+                                                trigger_reason=trigger_reason,
                                                 inherited_summary=ctx["story_state"],
                                             ),
-                                            lane_status="paused",
+                                            lane_status="running",
                                         )
-                                        return ctx
-
-                                    # Mark summarizing before issuing the lightweight state-card request
-                                    _persist_flywheel_update(
-                                        lane_index,
-                                        round_entry=_make_round_entry(
-                                            ctx["round_num"],
-                                            ctx["round_cids"],
-                                            status="summarizing",
-                                            trigger_reason=trigger_reason,
-                                            inherited_summary=ctx["story_state"],
-                                        ),
-                                        lane_status="running",
-                                    )
 
                                     # Append summary prompt at tail of hot epoch_history to hit KV cache
                                     summary_messages = list(fixed_prefix_messages)
@@ -5847,21 +6103,113 @@ class TranslatorEngine:
                                             for tm in extracted_terms:
                                                 existing_terms_set.add(tm["src"])
                                         ctx["story_state"] = summary_text
+                                        if is_bf:
+                                            _persist_flywheel_update(
+                                                lane_index,
+                                                lane_status="running",
+                                                new_terms=extracted_terms,
+                                                is_backfill=True,
+                                                backfill_round_entry=_make_round_entry(
+                                                    bf_rno,
+                                                    ctx["round_cids"],
+                                                    status="summarized",
+                                                    trigger_reason=trigger_reason,
+                                                    summary=summary_text,
+                                                    terms=extracted_terms,
+                                                    error="",
+                                                ),
+                                                backfill_status="running",
+                                            )
+                                        else:
+                                            _persist_flywheel_update(
+                                                lane_index,
+                                                round_entry=_make_round_entry(
+                                                    ctx["round_num"],
+                                                    ctx["round_cids"],
+                                                    status="summarized",
+                                                    trigger_reason=trigger_reason,
+                                                    summary=summary_text,
+                                                    terms=extracted_terms,
+                                                    error="",
+                                                ),
+                                                lane_status="running",
+                                                new_terms=extracted_terms,
+                                            )
+                                    except self._TaskCancelledError:
+                                        if is_bf:
+                                            _persist_flywheel_update(
+                                                lane_index,
+                                                lane_status="paused",
+                                                is_backfill=True,
+                                                backfill_status="paused",
+                                            )
+                                        else:
+                                            _persist_flywheel_update(
+                                                lane_index,
+                                                round_entry=_make_round_entry(
+                                                    ctx["round_num"],
+                                                    ctx["round_cids"],
+                                                    status="active",
+                                                    trigger_reason="none",
+                                                    inherited_summary=ctx["story_state"],
+                                                ),
+                                                lane_status="paused",
+                                            )
+                                        return ctx
+                                    except Exception as sum_exc:
+                                        # Fail-Open: never block or interrupt translation; keep previous story_state
+                                        if is_bf:
+                                            _persist_flywheel_update(
+                                                lane_index,
+                                                lane_status="running",
+                                                is_backfill=True,
+                                                backfill_round_entry=_make_round_entry(
+                                                    bf_rno,
+                                                    ctx["round_cids"],
+                                                    status="failed",
+                                                    trigger_reason=trigger_reason,
+                                                    summary="",
+                                                    inherited_summary=ctx["story_state"],
+                                                    terms=[],
+                                                    error=str(sum_exc)[:120],
+                                                ),
+                                                backfill_status="running",
+                                            )
+                                        else:
+                                            _persist_flywheel_update(
+                                                lane_index,
+                                                round_entry=_make_round_entry(
+                                                    ctx["round_num"],
+                                                    ctx["round_cids"],
+                                                    status="failed",
+                                                    trigger_reason=trigger_reason,
+                                                    summary="",
+                                                    inherited_summary=ctx["story_state"],
+                                                    terms=[],
+                                                    error=str(sum_exc)[:120],
+                                                ),
+                                                lane_status="running",
+                                            )
+
+                                    # Reset epoch_history preserving last 1 turn with <story_state> at top of user msg
+                                    last_u, last_a = epoch_history[-1]
+                                    injected_last_u = _inject_story_state_into_user_message(
+                                        last_u, ctx["story_state"]
+                                    )
+                                    epoch_history[:] = [(injected_last_u, last_a)]
+                                    if not is_bf:
+                                        ctx["round_num"] = int(ctx["round_num"]) + 1
+                                    ctx["round_cids"] = []
+                                    ctx["carried_round_chars"] = 0
+                                else:
+                                    if is_bf:
                                         _persist_flywheel_update(
                                             lane_index,
-                                            round_entry=_make_round_entry(
-                                                ctx["round_num"],
-                                                ctx["round_cids"],
-                                                status="summarized",
-                                                trigger_reason=trigger_reason,
-                                                summary=summary_text,
-                                                terms=extracted_terms,
-                                                error="",
-                                            ),
                                             lane_status="running",
-                                            new_terms=extracted_terms,
+                                            is_backfill=True,
+                                            backfill_status="running",
                                         )
-                                    except self._TaskCancelledError:
+                                    else:
                                         _persist_flywheel_update(
                                             lane_index,
                                             round_entry=_make_round_entry(
@@ -5871,49 +6219,15 @@ class TranslatorEngine:
                                                 trigger_reason="none",
                                                 inherited_summary=ctx["story_state"],
                                             ),
-                                            lane_status="paused",
-                                        )
-                                        return ctx
-                                    except Exception as sum_exc:
-                                        # Fail-Open: never block or interrupt translation; keep previous story_state
-                                        _persist_flywheel_update(
-                                            lane_index,
-                                            round_entry=_make_round_entry(
-                                                ctx["round_num"],
-                                                ctx["round_cids"],
-                                                status="failed",
-                                                trigger_reason=trigger_reason,
-                                                summary="",
-                                                inherited_summary=ctx["story_state"],
-                                                terms=[],
-                                                error=str(sum_exc)[:120],
-                                            ),
                                             lane_status="running",
                                         )
-
-                                    # Reset epoch_history preserving last 1 turn with <story_state> at top of user msg
-                                    last_u, last_a = epoch_history[-1]
-                                    injected_last_u = _inject_story_state_into_user_message(
-                                        last_u, ctx["story_state"]
-                                    )
-                                    epoch_history[:] = [(injected_last_u, last_a)]
-                                    ctx["round_num"] = int(ctx["round_num"]) + 1
-                                    ctx["round_cids"] = []
-                                    ctx["carried_round_chars"] = 0
-                                else:
-                                    _persist_flywheel_update(
-                                        lane_index,
-                                        round_entry=_make_round_entry(
-                                            ctx["round_num"],
-                                            ctx["round_cids"],
-                                            status="active",
-                                            trigger_reason="none",
-                                            inherited_summary=ctx["story_state"],
-                                        ),
-                                        lane_status="running",
-                                    )
                         except self._TaskCancelledError:
-                            _persist_flywheel_update(lane_index, lane_status="paused")
+                            _persist_flywheel_update(
+                                lane_index,
+                                lane_status="paused",
+                                is_backfill=is_bf,
+                                backfill_status="paused" if is_bf else None,
+                            )
                             return ctx
                         except Exception as exc:
                             self._record_external_chunk_failure(project_id, task_state, cid, str(exc))
@@ -5922,24 +6236,36 @@ class TranslatorEngine:
 
                     if not has_more_after_batch:
                         if cancel_event.is_set():
-                            _persist_flywheel_update(lane_index, lane_status="paused")
-                        else:
-                            tail_round = (
-                                _make_round_entry(
-                                    ctx["round_num"],
-                                    ctx["round_cids"],
-                                    status="tail_no_reset",
-                                    trigger_reason="tail",
-                                    inherited_summary=ctx["story_state"],
-                                )
-                                if ctx["round_cids"]
-                                else None
-                            )
                             _persist_flywheel_update(
                                 lane_index,
-                                round_entry=tail_round,
-                                lane_status="done",
+                                lane_status="paused",
+                                is_backfill=is_bf,
+                                backfill_status="paused" if is_bf else None,
                             )
+                        else:
+                            if is_bf:
+                                _persist_flywheel_update(
+                                    lane_index,
+                                    lane_status="done",
+                                    is_backfill=True,
+                                )
+                            else:
+                                tail_round = (
+                                    _make_round_entry(
+                                        ctx["round_num"],
+                                        ctx["round_cids"],
+                                        status="tail_no_reset",
+                                        trigger_reason="tail",
+                                        inherited_summary=ctx["story_state"],
+                                    )
+                                    if ctx["round_cids"]
+                                    else None
+                                )
+                                _persist_flywheel_update(
+                                    lane_index,
+                                    round_entry=tail_round,
+                                    lane_status="done",
+                                )
                     return ctx
 
                 if eff_mode == "epoch":

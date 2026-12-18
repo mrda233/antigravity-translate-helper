@@ -97,7 +97,7 @@
 
 ```text
 antigravity-translate-helper/
-├── plugin.json                  # 插件清单（"翻译助手", v1.4.0）
+├── plugin.json                  # 插件清单（"翻译助手", v1.5.0）
 ├── mcp_config.json              # 本地 stdio MCP App 注册配置（serverKey: tr）
 ├── mcp_server.py                # 纯标准库 JSON-RPC 2.0 MCP 后端服务
 ├── translator_engine.py         # 切片、标杆定调、多飞轮 Epoch、补洞、词库与互斥锁核心引擎
@@ -113,6 +113,12 @@ antigravity-translate-helper/
     ├── test_engine.py           # 引擎核心、飞轮、补洞、job_mode 与双向互斥单元测试
     └── test_mcp_server.py       # MCP 协议、Schema 红线、前端完整性与 stdio 子进程测试
 ```
+
+#### v1.5.0 更新摘要
+- **双模式试翻抽样**：支持 `representative`（精选代表片：按对话密度、说话人数、词库命中打分并分散选片）与 `sequential`（从头顺序试翻），侧边栏新增「试翻策略」分段开关。
+- **Agent 标杆块全生命周期**：支持手动指定/自动锁定标杆块、`pilot_step(reset=True)` 清理旧标杆、首轮 `translate_step` 按行截断注入标杆示例（≤1400 字）；矩阵中 `pilot_pending` 切片以翠绿底+蓝框独立高亮并计入已试翻进度。
+- **子 Agent 混合审计**：实时记录卷级估算指标，并在本地 Antigravity 账本可用时自动对齐真实 Token、缓存命中率与成本（严禁透传敏感字段）。
+- **额度预估与切分优化**：额度预估表拆分为「5H 窗口 / 7D 周额度」双列；Agent 模式默认切分微调为 `2400 / 3000`、`chunks_per_volume=18`。
 
 #### 运行时本地数据（`PLUGIN_DATA/`，自动忽略不进 Git）
 
@@ -235,7 +241,7 @@ The server exposes strictly **7 top-level tools** (`serverKey = "tr"`, max regis
 
 ```text
 antigravity-translate-helper/
-├── plugin.json                  # Plugin manifest ("翻译助手", v1.4.0)
+├── plugin.json                  # Plugin manifest ("翻译助手", v1.5.0)
 ├── mcp_config.json              # Local stdio MCP App registration (serverKey: tr)
 ├── mcp_server.py                # Stdlib-only JSON-RPC 2.0 MCP server
 ├── translator_engine.py         # Chunking, exemplar pilot, Epoch flywheel, backfill, glossary & mutex engine
@@ -276,3 +282,11 @@ scripts\run_python.cmd -m unittest discover -s tests -v
 
 * **In Scope**: High-consistency translation, glossary/term accumulation, and abnormal chunk recovery for visual novel (Galgame) scripts, light novels, serialized fiction, long Markdown files, and technical docs.
 * **Non-Goals (Keeping Zero Dependencies)**: Complex layout parsing (PDF / EPUB / SRT) or binary game-engine archive unpacking/repacking (pair with dedicated extract/inject toolchains such as GalTransl via plain text or JSON).
+
+### Changelog
+
+#### v1.5.0
+* **Dual-Mode Pilot Sampling**: Added `representative` (scored by dialogue density, speaker count, and glossary hits, distributed across sections) and `sequential` pilot modes, with a segmented toggle in the sidebar.
+* **Agent Exemplar Lifecycle**: Added manual/auto exemplar locking, clean `pilot_step(reset=True)` reset, and first-turn `translate_step` compact exemplar injection (≤1,400 chars); `pilot_pending` chunks now highlight in emerald-green with a blue border in the matrix.
+* **Hybrid Subagent Audit**: Records real-time volume estimates and upgrades to actual Antigravity ledger tokens, cache hit rates, and cost when available (without exposing sensitive fields).
+* **Quota & Chunking Refinements**: Split Gemini 4 quota estimates into **5H Window / 7D Weekly** columns; tuned Agent default chunking to `2400 / 3000` chars with `chunks_per_volume=18`.

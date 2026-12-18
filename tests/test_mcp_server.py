@@ -845,6 +845,96 @@ class TestMCPServerProtocolAndRouting(unittest.TestCase):
         self.assertTrue(rej["rejected"])
         self.assertEqual(rej["reason"], "agent_task_active")
 
+    def test_mcp_v150_pilot_mode_set_exemplar_and_agent_audit_passthrough(self):
+        # 1. app_launch persists pilot_mode
+        saved_launch = self._call(
+            "app_launch",
+            {"action": "save", "preset": {"pilot_mode": "sequential"}},
+        )["structuredContent"]
+        self.assertEqual(saved_launch["preset"]["pilot_mode"], "sequential")
+
+        # 2. init_sample + pilot_step + app_jobs(set_exemplar) + approve_pilot
+        self._call(
+            "translate_job_run",
+            {
+                "action": "init_sample",
+                "source_path": str(self.src_file),
+                "project_id": "mcp_v150_job",
+                "guide_text": "# 规范\n妃愛称主角哥哥。",
+                "target_chars": 220,
+                "max_chars": 340,
+            },
+        )
+        p0 = self._payload(self._call(
+            "translate_job_run",
+            {"action": "pilot_step", "project_id": "mcp_v150_job", "mode": "representative", "count": 2},
+        ))
+        self.assertEqual(p0["next_action"], "translate_pilot")
+        p1 = self._payload(self._call(
+            "translate_job_run",
+            {
+                "action": "pilot_step",
+                "project_id": "mcp_v150_job",
+                "chunk_id": p0["chunk_id"],
+                "translated_text": p0["source_text"].replace("お兄ちゃん", "哥哥"),
+            },
+        ))
+        if p1.get("next_action") == "translate_pilot":
+            p2 = self._payload(self._call(
+                "translate_job_run",
+                {
+                    "action": "pilot_step",
+                    "project_id": "mcp_v150_job",
+                    "chunk_id": p1["chunk_id"],
+                    "translated_text": p1["source_text"].replace("お兄ちゃん", "哥哥"),
+                },
+            ))
+            self.assertEqual(p2["next_action"], "pilot_ready_for_review")
+            chosen_cid = p1["chunk_id"]
+        else:
+            chosen_cid = p0["chunk_id"]
+
+        set_ex = self._call(
+            "app_jobs",
+            {"action": "set_exemplar", "project_id": "mcp_v150_job", "chunk_id": chosen_cid},
+        )["structuredContent"]
+        self.assertTrue(set_ex["saved"])
+        self.assertEqual(set_ex["exemplar_chunk_id"], chosen_cid)
+
+        app = self._payload(self._call(
+            "translate_job_run",
+            {"action": "approve_pilot", "project_id": "mcp_v150_job"},
+        ))
+        self.assertEqual(app["exemplar_chunk_id"], chosen_cid)
+        self.assertEqual(app["exemplar_selection_source"], "manual")
+
+        # 3. translate_step first call includes exemplar; 2nd call omits exemplar; detail exposes agent_audit
+        st0 = self._payload(self._call(
+            "translate_job_run",
+            {"action": "translate_step", "project_id": "mcp_v150_job", "volume_index": 0},
+        ))
+        self.assertEqual(st0["next_action"], "translate")
+        self.assertIn("exemplar", st0)
+        self.assertEqual(st0["exemplar"]["chunk_id"], chosen_cid)
+
+        st1 = self._payload(self._call(
+            "translate_job_run",
+            {
+                "action": "translate_step",
+                "project_id": "mcp_v150_job",
+                "volume_index": 0,
+                "chunk_id": st0["chunk_id"],
+                "translated_text": st0["source_text"].replace("お兄ちゃん", "哥哥"),
+            },
+        ))
+        if st1.get("next_action") == "translate":
+            self.assertNotIn("exemplar", st1)
+
+        detail = self._call("app_jobs", {"action": "detail", "project_id": "mcp_v150_job"})["structuredContent"]
+        self.assertIn("agent_audit", detail)
+        self.assertEqual(detail["exemplar_chunk_id"], chosen_cid)
+        self.assertGreater(len(detail["agent_audit"]["volumes"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

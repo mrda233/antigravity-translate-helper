@@ -856,8 +856,8 @@ details.card[open] summary { margin-bottom: 8px; }
   gap: 3px;
   padding: 3px;
   border-radius: var(--radius);
-  background: var(--bg-tertiary);
-  border: 1px solid var(--border-primary);
+  background: #F1F5F9;
+  border: 1px solid #E2E8F0;
 }
 .seg-btn {
   appearance: none;
@@ -874,13 +874,14 @@ details.card[open] summary { margin-bottom: 8px; }
   font-size: 12px;
   font-weight: 500;
   text-align: center;
-  transition: background 0.15s, color 0.15s, border-color 0.15s;
+  transition: background 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s;
 }
 .seg-btn:hover { color: var(--text-primary); }
 .seg-btn.active {
-  background: var(--bg-primary);
-  color: var(--text-primary);
-  border-color: var(--border-primary);
+  background: #EFF6FF;
+  color: #1D4ED8;
+  border: 1px solid #93C5FD;
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.12);
   font-weight: 600;
 }
 .seg-btn.active.seg-ext {
@@ -1275,6 +1276,7 @@ details.card[open] summary { margin-bottom: 8px; }
 }
 .mc-pending { background: #E5E7EB; }
 .mc-running { background: #F59E0B; animation: matrixPulse 1.3s ease-in-out infinite; }
+.mc-pilot { background: #34D399; box-shadow: inset 0 0 0 2px #2563EB; }
 .mc-done { background: #10B981; }
 .mc-exemplar { background: #3B82F6; }
 .mc-abnormal { background: #EF4444; }
@@ -1374,18 +1376,72 @@ details.card[open] summary { margin-bottom: 8px; }
 #tab-launch[data-work-mode="agent"] #extTaskBanner,
 #tab-launch[data-work-mode="agent"] #extLaunchPanel,
 #tab-launch[data-work-mode="agent"] #jobExtActionBar,
-#tab-launch[data-work-mode="agent"] #jobExemplarBadge,
-#tab-launch[data-work-mode="agent"] #btnPreviewExemplar,
-#tab-launch[data-work-mode="agent"] #exemplarInlinePanel,
-#tab-launch[data-work-mode="agent"] #flywheelRightPane,
-#tab-launch[data-work-mode="agent"] #legendExemplarItem {
+#tab-launch[data-work-mode="agent"] #flywheelRightPane {
   display: none !important;
 }
 #tab-launch[data-work-mode="external"] #agentAutoExtractRow,
+#tab-launch[data-work-mode="external"] #agentPilotModeRow,
 #tab-launch[data-work-mode="external"] #agentLaunchActions,
 #tab-launch[data-work-mode="external"] #agentGuideCard,
+#tab-launch[data-work-mode="external"] #agentAuditCard,
+#tab-launch[data-work-mode="external"] #btnCopyAgentResetPilot,
 #tab-launch[data-work-mode="external"] #subagentInfoCard {
   display: none !important;
+}
+
+.audit-summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.audit-summary-strip strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.audit-table-wrap {
+  overflow-x: auto;
+}
+.audit-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.audit-table th,
+.audit-table td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-primary);
+  white-space: nowrap;
+}
+.audit-table th {
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  font-size: 11px;
+}
+.audit-table tr:last-child td {
+  border-bottom: none;
+}
+.audit-warn-ctx {
+  color: #D97706;
+  font-weight: 600;
+}
+.badge-audit-ledger {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.badge-audit-est {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-primary);
 }
 
 .job-select-wrap {
@@ -1587,6 +1643,19 @@ details.card[open] summary { margin-bottom: 8px; }
             <textarea id="launchSupplementary" rows="3" placeholder="可选：输入本次临时补充要求（如特殊口癖、禁词或试翻说明）..."></textarea>
           </div>
 
+          <div class="field" id="agentPilotModeRow">
+            <label>
+              <span class="label-title-wrap">
+                <span>试翻策略</span>
+                <span class="help-tip" tabindex="0" data-tip="精选代表片：优先抽取高对话密度、多角色互动且命中词库的饱满片段（多片按区段分散取样）；从头顺序试翻：从第 0 片起按顺序试翻" title="精选代表片：优先抽取高对话密度、多角色互动且命中词库的饱满片段（多片按区段分散取样）；从头顺序试翻：从第 0 片起按顺序试翻" aria-label="试翻策略说明">?</span>
+              </span>
+            </label>
+            <div id="agentPilotModeSeg" class="seg-control" role="tablist" aria-label="Agent 试翻策略">
+              <button type="button" class="seg-btn active" data-pilot-mode="representative" role="tab">精选代表片（推荐）</button>
+              <button type="button" class="seg-btn" data-pilot-mode="sequential" role="tab">从头顺序试翻</button>
+            </div>
+          </div>
+
           <div class="switch-row" id="agentAutoExtractRow">
             <div class="switch-label">
               <span class="switch-title">允许模型自动提炼规范</span>
@@ -1772,6 +1841,7 @@ details.card[open] summary { margin-bottom: 8px; }
               <span id="jobStageBadge" class="badge">-</span>
               <span id="jobExemplarBadge" class="badge badge-done" style="display:none;"></span>
               <button type="button" id="btnPreviewExemplar" class="btn btn-xs" style="display:none;">预览 / 微调标杆</button>
+              <button type="button" id="btnCopyAgentResetPilot" class="btn btn-xs" style="display:none;">复制推翻重翻口令</button>
               <button type="button" id="btnOpenJobDirInline" class="btn btn-xs" style="display:none;">打开目录</button>
             </div>
             <span id="jobProgressText" class="muted">0%</span>
@@ -1826,6 +1896,7 @@ details.card[open] summary { margin-bottom: 8px; }
               <div id="matrixLegend" class="matrix-legend">
                 <span class="matrix-legend-item"><span class="legend-dot mc-pending"></span>待翻 <strong id="cntPending">0</strong></span>
                 <span class="matrix-legend-item"><span class="legend-dot mc-running"></span>翻译中 <strong id="cntRunning">0</strong></span>
+                <span class="matrix-legend-item" id="legendPilotItem" style="display:none;"><span class="legend-dot mc-pilot"></span>试翻待审 <strong id="cntPilot">0</strong></span>
                 <span class="matrix-legend-item"><span class="legend-dot mc-done"></span>已完成 <strong id="cntDone">0</strong></span>
                 <span class="matrix-legend-item" id="legendExemplarItem"><span class="legend-dot mc-exemplar"></span>标杆 <strong id="cntExemplar">0</strong></span>
                 <span class="matrix-legend-item"><span class="legend-dot mc-abnormal"></span>异常 <strong id="cntAbnormal">0</strong></span>
@@ -1870,6 +1941,33 @@ details.card[open] summary { margin-bottom: 8px; }
 
         <div id="abnormalCardsList" class="list-stack">
           <div class="empty-state">暂无异常或拒翻切片</div>
+        </div>
+      </div>
+
+      <!-- Agent 卷级审计卡片 (Visible in agent mode when agent_audit.volumes.length > 0) -->
+      <div class="card" id="agentAuditCard" style="display:none;">
+        <div class="card-header" style="margin-bottom:8px;">
+          <div class="card-title">
+            <span>Agent 卷级审计</span>
+            <span id="agentAuditSourceBadge" class="badge badge-audit-est">估算</span>
+          </div>
+          <span id="agentAuditSubHint" class="muted" style="font-size:11px;"></span>
+        </div>
+        <div id="agentAuditSummaryStrip" class="audit-summary-strip"></div>
+        <div class="audit-table-wrap">
+          <table class="audit-table">
+            <thead>
+              <tr>
+                <th>卷号</th>
+                <th>模型</th>
+                <th>片数 / 调用次</th>
+                <th>峰值上下文</th>
+                <th>缓存命中</th>
+                <th>总 Token / 耗时</th>
+              </tr>
+            </thead>
+            <tbody id="agentAuditTableBody"></tbody>
+          </table>
         </div>
       </div>
 
@@ -2269,6 +2367,7 @@ details.card[open] summary { margin-bottom: 8px; }
       <div class="row" style="gap:6px;flex-wrap:wrap;">
         <button type="button" id="btnChunkRetranslateMain" class="btn btn-sm">主力节点重翻</button>
         <button type="button" id="btnChunkRetranslateLead" class="btn btn-sm">领航节点重翻</button>
+        <button type="button" id="btnChunkSetExemplar" class="btn btn-sm" style="display:none;">设为标杆块</button>
       </div>
       <button type="button" id="btnChunkSave" class="btn btn-sm btn-primary">保存修改</button>
     </div>
@@ -2451,7 +2550,8 @@ details.card[open] summary { margin-bottom: 8px; }
       project_id: "",
       supplementary_guide: "",
       source_path: "",
-      auto_extract: false
+      auto_extract: false,
+      pilot_mode: "representative"
     },
     sourceMeta: {
       exists: false,
@@ -2555,6 +2655,7 @@ details.card[open] summary { margin-bottom: 8px; }
     if (tabLaunch) {
       tabLaunch.setAttribute("data-work-mode", isExt ? "external" : "agent");
     }
+    if ($("agentPilotModeRow")) $("agentPilotModeRow").style.display = isExt ? "none" : "flex";
     if ($("agentAutoExtractRow")) $("agentAutoExtractRow").style.display = isExt ? "none" : "flex";
     if ($("agentLaunchActions")) $("agentLaunchActions").style.display = isExt ? "none" : "flex";
     if ($("agentGuideCard")) $("agentGuideCard").style.display = isExt ? "none" : "block";
@@ -2571,6 +2672,7 @@ details.card[open] summary { margin-bottom: 8px; }
     }
     renderMasterControlBar();
     renderFlywheelPane(false);
+    renderAgentAuditCard();
     syncMatrixSplitLayout();
   }
 
@@ -2861,7 +2963,8 @@ details.card[open] summary { margin-bottom: 8px; }
         project_id: data.preset.project_id || "",
         supplementary_guide: data.preset.supplementary_guide || "",
         source_path: data.preset.source_path || "",
-        auto_extract: !!data.preset.auto_extract
+        auto_extract: !!data.preset.auto_extract,
+        pilot_mode: (data.preset.pilot_mode === "sequential" ? "sequential" : "representative")
       };
       state.sourceMeta = {
         exists: !!data.exists,
@@ -3002,14 +3105,17 @@ details.card[open] summary { margin-bottom: 8px; }
   function syncJobProgressBarFromMatrix(data) {
     if (!data || !state.currentJobId || data.project_id !== state.currentJobId) return;
     const total = Number(data.total_chunks || 0);
-    // counts.done already includes completed exemplar chunks (counts.exemplar is not mutually exclusive)
-    const done = Math.min(total, Math.max(0, Number((data.counts && data.counts.done) || 0)));
+    // counts.done already includes completed exemplar chunks (counts.exemplar is not mutually exclusive);
+    // pilot_pending chunks are also counted toward completed/piloted progress rather than pending.
+    const doneOnly = Math.max(0, Number((data.counts && data.counts.done) || 0));
+    const pilotDone = Math.max(0, Number((data.counts && data.counts.pilot_pending) || 0));
+    const done = Math.min(total, doneOnly + pilotDone);
     const pctRaw = total > 0 ? Math.min(100, Math.max(0, (done * 100) / total)) : 0;
     const pctText = (total > 0 && done > 0 && done < total)
       ? pctRaw.toFixed(2).replace(/\.?0+$/, "")
       : String(Math.round(pctRaw));
     if ($("jobProgressText")) {
-      $("jobProgressText").textContent = pctText + "% (" + done + "/" + total + ")";
+      $("jobProgressText").textContent = pctText + "% (" + done + "/" + total + (pilotDone > 0 ? " · 含试翻待审 " + pilotDone : "") + ")";
     }
     if ($("jobProgressBar")) {
       $("jobProgressBar").style.width = pctRaw.toFixed(2) + "%";
@@ -3293,6 +3399,10 @@ details.card[open] summary { margin-bottom: 8px; }
       $("launchSupplementary").value = state.preset.supplementary_guide || "";
     }
     $("launchAutoExtract").checked = !!state.preset.auto_extract;
+    const pMode = state.preset.pilot_mode === "sequential" ? "sequential" : "representative";
+    document.querySelectorAll("#agentPilotModeSeg .seg-btn").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-pilot-mode") === pMode);
+    });
     renderLaunchSummary();
     updateLaunchCollapseUI();
   }
@@ -3404,6 +3514,9 @@ details.card[open] summary { margin-bottom: 8px; }
     const blockedCount = allChunks.filter(function (c) {
       return c.status === "blocked";
     }).length;
+    const pilotPendingCount = allChunks.filter(function (c) {
+      return c && c.status === "pilot_pending";
+    }).length;
     const resumableCount = pendingCount + blockedCount;
     const abnormalCount = allChunks.filter(function (c) {
       return c.status === "suspect" || c.status === "refused" || c.status === "blocked";
@@ -3419,6 +3532,9 @@ details.card[open] summary { margin-bottom: 8px; }
       } else if (d.has_active_agent_task || hasAgentInProgressChunk) {
         stageBadge.textContent = "Agent 翻译中";
         stageBadge.className = "badge badge-done_external";
+      } else if (pilotPendingCount > 0) {
+        stageBadge.textContent = "已试翻 (" + pilotPendingCount + ") / 待确认";
+        stageBadge.className = "badge badge-done";
       } else if (resumableCount > 0) {
         if (state.activeExtProjectId === d.project_id && state.activeExtStatus === "paused") {
           stageBadge.textContent = "已暂停 / 待续翻";
@@ -3495,6 +3611,7 @@ details.card[open] summary { margin-bottom: 8px; }
     }
     const map = {
       pending: "待翻",
+      pilot_pending: "试翻待审",
       retry_pending: "待重翻",
       running: "翻译中",
       in_progress: "翻译中",
@@ -3912,8 +4029,11 @@ details.card[open] summary { margin-bottom: 8px; }
     sec.style.display = "flex";
     syncMatrixSplitLayout();
     const counts = data.counts || {};
+    const pilotCnt = Number(counts.pilot_pending || 0);
     if ($("cntPending")) $("cntPending").textContent = String(counts.pending || 0);
     if ($("cntRunning")) $("cntRunning").textContent = String(counts.running || 0);
+    if ($("legendPilotItem")) $("legendPilotItem").style.display = pilotCnt > 0 ? "inline-flex" : "none";
+    if ($("cntPilot")) $("cntPilot").textContent = String(pilotCnt);
     if ($("cntDone")) $("cntDone").textContent = String(counts.done || 0);
     if ($("cntExemplar")) $("cntExemplar").textContent = String(counts.exemplar || 0);
     if ($("cntAbnormal")) $("cntAbnormal").textContent = String(counts.abnormal || 0);
@@ -3983,6 +4103,8 @@ details.card[open] summary { margin-bottom: 8px; }
           colorCls = "mc-abnormal";
         } else if (item.is_exemplar) {
           colorCls = "mc-exemplar";
+        } else if (item.status === "pilot_pending") {
+          colorCls = "mc-pilot";
         } else if (item.status === "done" || item.status === "done_external") {
           colorCls = "mc-done";
         }
@@ -3994,7 +4116,9 @@ details.card[open] summary { margin-bottom: 8px; }
             : "";
         const gapCls = (c + 1) % 5 === 0 && c < slice.length - 1 ? " matrix-cell-gap5" : "";
 
-        const tipParts = ["#" + (item.index || item.chunk_id), formatMatrixCellStatusText(item)];
+        const tipParts = (item.status === "pilot_pending" && !item.is_exemplar)
+          ? ["试翻待审 #" + (item.index || item.chunk_id)]
+          : ["#" + (item.index || item.chunk_id), formatMatrixCellStatusText(item)];
         if (item.len_ratio && item.len_ratio > 0) {
           tipParts.push("长度比 " + Number(item.len_ratio).toFixed(2));
         }
@@ -4033,14 +4157,28 @@ details.card[open] summary { margin-bottom: 8px; }
 
     const btnMain = $("btnChunkRetranslateMain");
     const btnLead = $("btnChunkRetranslateLead");
+    const btnSetEx = $("btnChunkSetExemplar");
     const warn = $("chunkModalBusyHint");
-    if (btnMain) btnMain.disabled = isBusy || !cfg.api_id;
+    const isAgentMode = state.launchMode === "agent";
+    if (btnMain) {
+      btnMain.style.display = isAgentMode ? "none" : "inline-block";
+      btnMain.disabled = isBusy || !cfg.api_id;
+    }
     if (btnLead) {
-      btnLead.style.display = hasLead ? "inline-block" : "none";
+      btnLead.style.display = (!isAgentMode && hasLead) ? "inline-block" : "none";
       btnLead.disabled = isBusy || !hasLead;
     }
+    if (btnSetEx) {
+      const md = state.chunkModalData;
+      const st = md ? String(md.status || "") : "";
+      const hasTr = md ? !!String(md.translated_text || "").trim() : false;
+      const canSetEx = isAgentMode && (st === "done" || st === "done_external" || st === "pilot_pending") && hasTr;
+      btnSetEx.style.display = canSetEx ? "inline-block" : "none";
+      btnSetEx.disabled = !canSetEx;
+      btnSetEx.textContent = (md && md.is_exemplar) ? "当前已是标杆块" : "设为标杆块";
+    }
     if (warn) {
-      warn.style.display = isBusy ? "block" : "none";
+      warn.style.display = (!isAgentMode && isBusy) ? "block" : "none";
       warn.textContent = agentLocked
         ? "当前任务正由 Agent 翻译中，已锁定外部 API 重翻。"
         : "后台任务正在运行中，请先暂停任务再触发单片重翻。";
@@ -4105,6 +4243,72 @@ details.card[open] summary { margin-bottom: 8px; }
     }
   }
 
+  function formatAuditTokens(num) {
+    const n = Number(num || 0);
+    if (n >= 1000000) return (n / 1000000).toFixed(2) + "M";
+    if (n >= 1000) return (n / 1000).toFixed(1) + "k";
+    return String(n);
+  }
+
+  function formatAuditDuration(sec) {
+    const s = Math.max(0, Math.round(Number(sec || 0)));
+    if (s >= 3600) return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
+    if (s >= 60) return Math.floor(s / 60) + "m " + (s % 60) + "s";
+    return s + "s";
+  }
+
+  function renderAgentAuditCard() {
+    const card = $("agentAuditCard");
+    if (!card) return;
+    const d = state.jobDetail;
+    const audit = d && d.agent_audit;
+    const vols = (audit && Array.isArray(audit.volumes)) ? audit.volumes : [];
+    if (state.launchMode !== "agent" || !d || !vols.length) {
+      card.style.display = "none";
+      return;
+    }
+    card.style.display = "block";
+    const srcBadge = $("agentAuditSourceBadge");
+    if (srcBadge) {
+      const isLedger = audit.source === "ledger";
+      const isMixed = audit.source === "mixed";
+      srcBadge.textContent = isLedger ? "实测（本地账本）" : (isMixed ? "混合（部分实测）" : "估算");
+      srcBadge.className = "badge " + (isLedger || isMixed ? "badge-audit-ledger" : "badge-audit-est");
+    }
+    const tot = audit.totals || {};
+    const hitPct = Math.round(Number(tot.cache_hit_rate || 0) * 100);
+    const costStr = Number(tot.cost_usd || 0) > 0 ? ("$" + Number(tot.cost_usd).toFixed(3)) : "-";
+    if ($("agentAuditSubHint")) {
+      $("agentAuditSubHint").textContent = "共 " + vols.length + " 卷";
+    }
+    if ($("agentAuditSummaryStrip")) {
+      $("agentAuditSummaryStrip").innerHTML =
+        "<span>总调用: <strong>" + escapeHtml(tot.call_count || 0) + " 次</strong></span>" +
+        "<span>总 Token: <strong>" + escapeHtml(formatAuditTokens(tot.total_tokens || 0)) + "</strong></span>" +
+        "<span>平均缓存命中: <strong>" + escapeHtml(hitPct) + "%</strong></span>" +
+        "<span>参考成本: <strong>" + escapeHtml(costStr) + "</strong></span>";
+    }
+    if ($("agentAuditTableBody")) {
+      $("agentAuditTableBody").innerHTML = vols.map(function (v) {
+        const peak = Number(v.peak_context_tokens || 0);
+        const peakCls = peak >= 160000 ? "audit-warn-ctx" : "";
+        const peakTitle = peak >= 160000 ? ' title="峰值上下文 >= 160k，接近长上下文高价区间"' : "";
+        const vHit = v.source === "ledger" ? (Math.round(Number(v.cache_hit_rate || 0) * 100) + "%") : "-";
+        const vCost = (v.source === "ledger" && Number(v.cost_usd || 0) > 0) ? (" / $" + Number(v.cost_usd).toFixed(3)) : "";
+        return (
+          "<tr>" +
+            "<td class=\"mono\">卷 " + escapeHtml(v.volume_index) + "</td>" +
+            "<td>" + escapeHtml(v.model_label || "-") + "</td>" +
+            "<td class=\"mono\">" + escapeHtml(v.chunk_count || 0) + " / " + escapeHtml(v.call_count || 0) + "</td>" +
+            "<td class=\"mono " + peakCls + "\"" + peakTitle + ">" + escapeHtml(formatAuditTokens(peak)) + (peak >= 160000 ? " ⚠" : "") + "</td>" +
+            "<td class=\"mono\">" + escapeHtml(vHit) + "</td>" +
+            "<td class=\"mono\">" + escapeHtml(formatAuditTokens(v.total_tokens || 0)) + " / " + escapeHtml(formatAuditDuration(v.duration_sec || 0)) + escapeHtml(vCost) + "</td>" +
+          "</tr>"
+        );
+      }).join("");
+    }
+  }
+
   function renderAbnormalSection() {
     const d = state.jobDetail;
     const listEl = $("abnormalCardsList");
@@ -4120,9 +4324,11 @@ details.card[open] summary { margin-bottom: 8px; }
       if ($("flywheelRightPane")) $("flywheelRightPane").style.display = "none";
       if ($("jobExemplarBadge")) $("jobExemplarBadge").style.display = "none";
       if ($("btnPreviewExemplar")) $("btnPreviewExemplar").style.display = "none";
+      if ($("btnCopyAgentResetPilot")) $("btnCopyAgentResetPilot").style.display = "none";
       if ($("btnOpenJobDirInline")) $("btnOpenJobDirInline").style.display = "none";
       closeExemplarPanel();
       renderAgentGuideStepper();
+      renderAgentAuditCard();
       $("abnormalCountBadge").textContent = "0";
       $("abnormalCountBadge").className = "badge";
       listEl.innerHTML = '<div class="empty-state">' + escapeHtml(state.emptyJobHint || getModeEmptyJobHint()) + "</div>";
@@ -4141,7 +4347,7 @@ details.card[open] summary { margin-bottom: 8px; }
     const isExtMode = state.launchMode === "external";
     const exBadge = $("jobExemplarBadge");
     if (exBadge) {
-      if (isExtMode && d.exemplar_chunk_id) {
+      if (d.exemplar_chunk_id) {
         exBadge.textContent = "标杆 #" + d.exemplar_chunk_id;
         exBadge.style.display = "inline-block";
       } else {
@@ -4149,8 +4355,17 @@ details.card[open] summary { margin-bottom: 8px; }
       }
     }
     if ($("btnPreviewExemplar")) {
-      const canPreviewEx = isExtMode && !!(d.exemplar_chunk_id || (d.done_chunks || 0) > 0);
+      const canPreviewEx = isExtMode
+        ? !!(d.exemplar_chunk_id || (d.done_chunks || 0) > 0)
+        : !!d.exemplar_chunk_id;
+      $("btnPreviewExemplar").textContent = isExtMode ? "预览 / 微调标杆" : "预览标杆";
       $("btnPreviewExemplar").style.display = canPreviewEx ? "inline-block" : "none";
+    }
+    if ($("btnCopyAgentResetPilot")) {
+      const hasPilotPending = Array.isArray(d.chunks) && d.chunks.some(function (c) {
+        return c && c.status === "pilot_pending";
+      });
+      $("btnCopyAgentResetPilot").style.display = (!isExtMode && hasPilotPending) ? "inline-block" : "none";
     }
     if ($("btnOpenJobDirInline")) {
       $("btnOpenJobDirInline").style.display = isExtMode ? "none" : "inline-block";
@@ -4158,6 +4373,7 @@ details.card[open] summary { margin-bottom: 8px; }
 
     renderAgentGuideStepper();
     renderMasterControlBar();
+    renderAgentAuditCard();
 
     const abnormal = getAbnormalChunks();
     const agentLocked = isCurrentJobAgentLocked();
@@ -4372,7 +4588,8 @@ details.card[open] summary { margin-bottom: 8px; }
           project_id: res.preset.project_id || "",
           supplementary_guide: res.preset.supplementary_guide || "",
           source_path: res.preset.source_path || "",
-          auto_extract: !!res.preset.auto_extract
+          auto_extract: !!res.preset.auto_extract,
+          pilot_mode: (res.preset.pilot_mode === "sequential" ? "sequential" : "representative")
         };
         state.sourceMeta = {
           exists: !!res.exists,
@@ -4696,7 +4913,8 @@ details.card[open] summary { margin-bottom: 8px; }
           project_id: res.preset.project_id || "",
           supplementary_guide: res.preset.supplementary_guide || "",
           source_path: res.preset.source_path || "",
-          auto_extract: !!res.preset.auto_extract
+          auto_extract: !!res.preset.auto_extract,
+          pilot_mode: (res.preset.pilot_mode === "sequential" ? "sequential" : "representative")
         };
         state.sourceMeta = {
           exists: !!res.exists,
@@ -4743,6 +4961,18 @@ details.card[open] summary { margin-bottom: 8px; }
     schedulePersistLaunchPreset();
   });
 
+  document.querySelectorAll("#agentPilotModeSeg .seg-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      const nextMode = btn.getAttribute("data-pilot-mode") === "sequential" ? "sequential" : "representative";
+      if (state.preset.pilot_mode === nextMode) return;
+      state.preset.pilot_mode = nextMode;
+      document.querySelectorAll("#agentPilotModeSeg .seg-btn").forEach(function (b) {
+        b.classList.toggle("active", b.getAttribute("data-pilot-mode") === nextMode);
+      });
+      persistLaunchPreset();
+    });
+  });
+
   $("launchAutoExtract").addEventListener("change", function (e) {
     state.preset.auto_extract = !!e.target.checked;
     persistLaunchPreset();
@@ -4756,7 +4986,8 @@ details.card[open] summary { margin-bottom: 8px; }
         project_id: "",
         supplementary_guide: "",
         source_path: "",
-        auto_extract: false
+        auto_extract: false,
+        pilot_mode: "representative"
       };
       state.sourceMeta = { exists: false, file_name: "", size_bytes: 0 };
       renderLaunchConfig();
@@ -4855,6 +5086,12 @@ details.card[open] summary { margin-bottom: 8px; }
       } finally {
         btn.disabled = false;
       }
+    });
+  }
+
+  if ($("btnCopyAgentResetPilot")) {
+    $("btnCopyAgentResetPilot").addEventListener("click", function () {
+      copyTextWithFallback("推翻当前试翻，重新试翻", "已复制推翻重翻口令：推翻当前试翻，重新试翻");
     });
   }
 
@@ -5496,6 +5733,31 @@ details.card[open] summary { margin-bottom: 8px; }
   if ($("btnChunkRetranslateMain")) {
     $("btnChunkRetranslateMain").addEventListener("click", function () {
       retranslateSingleChunkFromModal(false);
+    });
+  }
+
+  if ($("btnChunkSetExemplar")) {
+    $("btnChunkSetExemplar").addEventListener("click", async function () {
+      if (!state.currentJobId || !state.chunkModalCid) return;
+      const btn = $("btnChunkSetExemplar");
+      btn.disabled = true;
+      try {
+        await callTool("app_jobs", {
+          action: "set_exemplar",
+          project_id: state.currentJobId,
+          chunk_id: state.chunkModalCid
+        });
+        showToast("已将切片 #" + state.chunkModalCid + " 设为标杆块", "success");
+        await loadJobDetail();
+        if (state.chunkModalData) {
+          state.chunkModalData.is_exemplar = true;
+          refreshChunkModalBusyState();
+        }
+      } catch (err) {
+        showToast("设置标杆块失败: " + err.message, "danger");
+      } finally {
+        refreshChunkModalBusyState();
+      }
     });
   }
 

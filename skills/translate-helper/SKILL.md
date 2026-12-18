@@ -64,17 +64,19 @@ description: >-
 
 ### 第 2 步：2–3 片试翻验收（同一对话直接切换模型）
 
-1. 用户确认后回复「试翻 3 片」（或指定高对话密度模式 `mode="high_dialogue"`）后，开始试翻：
-   - 首次调用：`translate_job_run(action="pilot_step", project_id=..., mode="sequential" | "high_dialogue", count=3)` 获取第 1 个试翻片（**首次领片会自动捎带一次完整 `style_guide_md`**，直接锁定遵守即可，后续片不再重复下发）。
+1. 用户确认后回复「试翻 3 片」（若用户未指定策略，**省略 `mode` 参数**，默认遵循面板 `pilot_mode`：`representative` 精选代表片 / `sequential` 顺序试翻；若用户口头明确要求「顺序试翻」或「精选试翻」，则显式传入 `mode="sequential"` 或 `mode="representative"`）后开始试翻：
+   - 首次调用：`translate_job_run(action="pilot_step", project_id=..., count=3)`（或按用户指定传 `mode`）获取第 1 个试翻片（**首次领片会自动捎带一次完整 `style_guide_md`**，直接锁定遵守即可，后续片不再重复下发）。
    - 翻完后在下一步 `pilot_step` 中同回合提交 `chunk_id` 与 `translated_text`，捎带取回下一片。
    - 每步聊天区仅输出单行确认（如 `✓ pilot #0`），直至返回 `next_action: "pilot_ready_for_review"`。
-2. 将 `pilot_preview_path` 展示给用户审校：
-   - 若用户要求微调口癖/人称/称谓：更新 `save_rules` 后，用 `pilot_step(..., reset=true)` 原地重翻验证。
-   - 若用户回复「确认，开始批翻」：
-     - **短尾直翻 / 试翻即全篇判断**：主对话可直接根据已知 `total_chunks - 已试翻片数 <= 3`（或整篇 `total_chunks <= 5`），**无需额外调用 `get_status`**，直接调用 `translate_job_run(action="approve_pilot", project_id=..., fetch_next=true)`：
-       - 若返回中已含 `auto_exported: true` 与 `export_path`（试翻即全篇），直接跳至第 3 步第 4 节输出结案汇报，**严禁再调 `get_status` 或 `export_text`**；
-       - 若返回中直接带回 `next_action: "translate"` 与下一个待翻切片（短尾直翻模式），**禁止拉起子代理**，直接在当前主对话复用热缓存连续调用 `translate_step` 完成剩余切片（严禁在聊天区重复输出译文，仅输出单行确认如 `✓ #3`）。
-     - **长篇多卷模式（剩余待翻 > 3 片且总片数 > 5）**：调用 `translate_job_run(action="approve_pilot", project_id=...)`（`fetch_next=false`），直接依据返回的 `next_volume_index` 进入第 3 步单轨子代理接力。
+2. 将 `pilot_preview_path` 与试翻切片号列表（`pilot_chunk_ids`）展示给用户审校，并提示用户三种后续操作：
+   - 直接回复「确认，开始批翻」：自动锁定最优标杆块并进入批翻；
+   - 回复「把 #X 设为标杆并开始批翻」：调用 `approve_pilot(..., exemplar_chunk_id="X")` 锁定指定标杆；
+   - 回复「推翻当前试翻，重新试翻」（或微调规范后重翻）：调用 `pilot_step(..., reset=true)` 原地清理旧试翻与旧标杆并重新抽样试翻。
+3. 确认批翻时的调用分支：
+   - **短尾直翻 / 试翻即全篇判断**：主对话可直接根据已知 `total_chunks - 已试翻片数 <= 3`（或整篇 `total_chunks <= 5`），**无需额外调用 `get_status`**，直接调用 `translate_job_run(action="approve_pilot", project_id=..., fetch_next=true, exemplar_chunk_id=<可选>)`：
+     - 若返回中已含 `auto_exported: true` 与 `export_path`（试翻即全篇），直接跳至第 3 步第 5 节输出结案汇报，**严禁再调 `get_status` 或 `export_text`**；
+     - 若返回中直接带回 `next_action: "translate"` 与下一个待翻切片（短尾直翻模式），**禁止拉起子代理**，直接在当前主对话复用热缓存连续调用 `translate_step` 完成剩余切片（严禁在聊天区重复输出译文，仅输出单行确认如 `✓ #3`）。
+   - **长篇多卷模式（剩余待翻 > 3 片且总片数 > 5）**：调用 `translate_job_run(action="approve_pilot", project_id=..., exemplar_chunk_id=<可选>)`（`fetch_next=false`），直接依据返回的 `next_volume_index` 进入第 3 步单轨子代理接力。
 
 ---
 
@@ -87,17 +89,18 @@ description: >-
 2. **长篇主对话调度循环（剩余待翻 > 3 片）**：
    - 优先直接使用 `approve_pilot` 返回的 `next_volume_index`；仅在跨卷接力或异常恢复时调用 `translate_job_run(action="get_status", project_id=..., heal_stalled=true)` 获取各卷进度。
    - 找出第一个 `pending > 0` 的 `volume_index`（包含 `pending` 与 `retry_pending` 切片）。
-   - 调用 `invoke_subagent`（`TypeName="self"`，`Model="inherit"`，每次**仅 1 个**，严禁并发多卷）派发该卷任务。
+   - 调用 `invoke_subagent`（`TypeName="self"`，`Model="inherit"`，每次**仅 1 个**，严禁并发多卷）派发该卷任务；**`Role` 统一命名为 `Volume {volume_index} Translator [{project_id[:12]}]`**（以便与本地审计账本精确对齐）。
    - 在子代理的 `Prompt` 中提供：
      - `project_id` 与目标 `volume_index`；
      - 锁定的精炼 `style_guide` 核心铁律 + 角色人设/称谓矩阵（卷内不可变前缀）；
+     - 严格模仿首轮 `translate_step` 下发的 `<exemplar>` 标杆译风与口吻（并将其固定在首轮上下文前缀中不再复述）；
      - 严格执行单步捎带循环与**禁双倍输出铁律**的指令。
    - 等待该子代理完成后，若子代理汇报中已带出 `auto_exported: true` 与 `export_path`，直接进入结案汇报；否则主对话调用 `get_status(heal_stalled=true)`（若子代理曾触发宿主 Safety Filter 硬截断，残留 `in_progress` 块将自动转标为 `blocked`），继续拉起下一卷，直至全部卷均无 `pending` 块。
 
 3. **单卷子代理内部执行协议**：
-   - 首次调用：`translate_job_run(action="translate_step", project_id=..., volume_index=...)`（**首次领片时引擎会自动捎带一次完整 `style_guide_md`**，包括新会话中直接重翻单个 `retry_pending` 切片的场景，确保永不盲翻；若因规范超长触发 32 KB 溢出指针，按指针读取即可）。
+   - 首次调用：`translate_job_run(action="translate_step", project_id=..., volume_index=...)`（**首次领片时引擎会自动捎带一次完整 `style_guide_md` 与紧凑 `<exemplar>` 标杆对照**，包括新会话中直接重翻单个 `retry_pending` 切片的场景，确保永不盲翻；第 2 片起不再重复下发；若因规范超长触发 32 KB 溢出指针，按指针读取即可）。
    - 收到 `next_action == "translate"` 后：
-     - 严格遵守开局锁定的翻译规范、当前片返回的 `matched_glossary` 子集，并衔接 `prev_context` 末尾 3–5 行保持语境连贯；
+     - 严格遵守开局锁定的翻译规范、`<exemplar>` 标杆的句式节奏与角色口吻、当前片返回的 `matched_glossary` 子集，并衔接 `prev_context` 末尾 3–5 行保持语境连贯；
      - 保留原文本的说话人标签、引号与换行结构；
      - 若 `harmless_hint == true`，采用更克制中性、符合文学语境的含蓄表达完成忠实翻译；
      - 立即调用下一次 `translate_step`，传入 `chunk_id` 与 `translated_text`（同回合提交并领取下一片）；

@@ -190,9 +190,9 @@ class TranslateMCPServer:
                             "type": "boolean",
                             "description": "Set true to allow model auto-extraction when no style guide is provided.",
                         },
-                        "target_chars": {"type": "integer", "description": "Target characters per chunk (default 3000)."},
-                        "max_chars": {"type": "integer", "description": "Max characters per chunk (default 4200)."},
-                        "chunks_per_volume": {"type": "integer", "description": "Chunks per volume (default 15)."},
+                        "target_chars": {"type": "integer", "description": "Target characters per chunk (default 2400 for agent, 3000 for external)."},
+                        "max_chars": {"type": "integer", "description": "Max characters per chunk (default 3000 for agent, 4200 for external)."},
+                        "chunks_per_volume": {"type": "integer", "description": "Chunks per volume (default 18)."},
                         "source_lang": {"type": "string", "description": "Source language code (default ja)."},
                         "target_lang": {"type": "string", "description": "Target language code (default zh-CN)."},
                         "style_summary": {"type": "string", "description": "Short style summary for save_rules."},
@@ -216,13 +216,17 @@ class TranslateMCPServer:
                         },
                         "chunk_id": {"type": "string", "description": "Chunk ID for pilot_step or translate_step."},
                         "translated_text": {"type": "string", "description": "Translated text to save for chunk_id."},
-                        "mode": {"type": "string", "enum": ["sequential", "high_dialogue"], "description": "Pilot chunk selection mode."},
+                        "mode": {"type": "string", "enum": ["representative", "sequential", "high_dialogue"], "description": "Pilot chunk selection mode."},
                         "count": {"type": "integer", "description": "Number of pilot chunks."},
                         "reset": {"type": "boolean", "description": "Reset pilot selection if true."},
                         "volume_index": {"type": "integer", "description": "Volume index for translate_step."},
                         "fetch_next": {
                             "type": "boolean",
                             "description": "For approve_pilot: set true to immediately fetch the next pending chunk in short-tail direct mode.",
+                        },
+                        "exemplar_chunk_id": {
+                            "type": "string",
+                            "description": "Optional chunk_id to lock as exemplar during approve_pilot.",
                         },
                         "include_style_guide": {
                             "type": "boolean",
@@ -317,6 +321,7 @@ class TranslateMCPServer:
                                 "ext_task",
                                 "get_exemplar",
                                 "save_exemplar",
+                                "set_exemplar",
                                 "chunk_page",
                                 "chunk_detail",
                                 "save_chunk",
@@ -470,9 +475,9 @@ class TranslateMCPServer:
                 style_guide_ids=list(raw_ids) if raw_ids else None,
                 work_project_id=args.get("work_project_id"),
                 glossary_path=args.get("glossary_path"),
-                target_chars=int(args.get("target_chars", 3000)),
-                max_chars=int(args.get("max_chars", 4200)),
-                chunks_per_volume=int(args.get("chunks_per_volume", 15)),
+                target_chars=int(args["target_chars"]) if args.get("target_chars") is not None else None,
+                max_chars=int(args["max_chars"]) if args.get("max_chars") is not None else None,
+                chunks_per_volume=int(args["chunks_per_volume"]) if args.get("chunks_per_volume") is not None else None,
                 source_lang=str(args.get("source_lang", "ja")),
                 target_lang=str(args.get("target_lang", "zh-CN")),
                 ui_alive=self.is_ui_alive(),
@@ -511,7 +516,7 @@ class TranslateMCPServer:
                 project_id=str(project_id),
                 chunk_id=args.get("chunk_id"),
                 translated_text=args.get("translated_text"),
-                mode=str(args.get("mode") or "sequential"),
+                mode=args.get("mode"),
                 count=int(args.get("count", 3)),
                 reset=bool(args.get("reset", False)),
             )
@@ -524,6 +529,7 @@ class TranslateMCPServer:
             res = self.engine.approve_pilot(
                 str(project_id),
                 fetch_next=bool(args.get("fetch_next", False)),
+                exemplar_chunk_id=args.get("exemplar_chunk_id"),
             )
             return _tool_result(res, apply_32kb_guard=True, overflow_dir=overflow_dir, include_structured=False)
 
@@ -779,7 +785,7 @@ class TranslateMCPServer:
                 glossary_path=args.get("glossary_path"),
                 target_chars=int(args.get("target_chars", 3000)),
                 max_chars=int(args.get("max_chars", 4200)),
-                chunks_per_volume=int(args.get("chunks_per_volume", 15)),
+                chunks_per_volume=int(args.get("chunks_per_volume", 18)),
                 source_lang=str(args.get("source_lang") or "ja"),
                 target_lang=str(args.get("target_lang") or "zh-CN"),
                 api_id=args.get("api_id"),
@@ -826,6 +832,12 @@ class TranslateMCPServer:
                 project_id=str(args["project_id"]),
                 translated_text=str(args.get("translated_text") or ""),
                 chunk_id=args.get("chunk_id"),
+            )
+            return _tool_result(res)
+        if action == "set_exemplar":
+            res = self.engine.set_exemplar_chunk(
+                project_id=str(args["project_id"]),
+                chunk_id=str(args["chunk_id"]),
             )
             return _tool_result(res)
         if action == "chunk_page":

@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -40,7 +41,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 DEFAULT_TARGET_CHARS = 3000
 DEFAULT_MAX_CHARS = 4200
-DEFAULT_CHUNKS_PER_VOLUME = 15
+DEFAULT_AGENT_TARGET_CHARS = 2400
+DEFAULT_AGENT_MAX_CHARS = 3000
+DEFAULT_CHUNKS_PER_VOLUME = 18
 DEFAULT_MIN_HALF_SPLIT_CHARS = 600
 MAX_UNCLOSED_QUOTE_LINES = 30
 MAX_PAYLOAD_BYTES = 32 * 1024  # 32 KB hard guard for MCP LLM tool responses
@@ -94,8 +97,19 @@ DEFAULT_LAUNCH_PRESET: Dict[str, Any] = {
     "supplementary_guide": "",
     "source_path": "",
     "auto_extract": False,
+    "pilot_mode": "representative",
     "updated_at": 0,
 }
+
+
+def _normalize_pilot_mode(raw: Any) -> str:
+    """Normalize pilot_mode to 'representative' | 'sequential' ('high_dialogue' aliases 'representative')."""
+    val = str(raw or "").strip().lower()
+    if val == "sequential":
+        return "sequential"
+    if val in ("representative", "high_dialogue", ""):
+        return "representative"
+    return "representative"
 
 _SCENE_BREAK_LINE_RE = re.compile(
     r"^(?:={3,}|-{3,}|_{3,}|\*{3,}|★{3,}|☆{3,}|◆{3,}|◇{3,}|■{3,}|□{3,}|━{3,}|─{3,}|～{3,}|~{3,}|#{3,}"
@@ -494,16 +508,19 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "hydrogen_low_med": {
             "label": "Gemini 4 Hydrogen (Low/Med)",
             "pct_per_100k_output": 2.1,
+            "pct_7d_per_100k_output": 0.35,
             "role": "日常批翻 / 角色语料提炼首选",
         },
         "neon_low_med": {
             "label": "Gemini 4 Neon (Low/Med)",
             "pct_per_100k_output": 7.2,
+            "pct_7d_per_100k_output": 1.2,
             "role": "核心女主个人线 / 高文学精翻",
         },
         "carbon": {
             "label": "Gemini 4 Carbon",
             "pct_per_100k_output": 16.0,
+            "pct_7d_per_100k_output": 2.7,
             "role": "仅建议冷启动定调，不推荐批量卷翻",
         },
     },
@@ -1854,6 +1871,7 @@ class TranslatorEngine:
                 "supplementary_guide": str(doc.get("supplementary_guide") or ""),
                 "source_path": normalize_source_path(doc.get("source_path") or ""),
                 "auto_extract": bool(doc.get("auto_extract", False)),
+                "pilot_mode": _normalize_pilot_mode(doc.get("pilot_mode")),
                 "updated_at": int(doc.get("updated_at") or 0),
             }
 
@@ -1887,12 +1905,14 @@ class TranslatorEngine:
             supplementary_guide = str(preset.get("supplementary_guide", current["supplementary_guide"]) or "")
             source_path = normalize_source_path(preset.get("source_path", current["source_path"]))
             auto_extract = bool(preset.get("auto_extract", current["auto_extract"]))
+            pilot_mode = _normalize_pilot_mode(preset.get("pilot_mode", current.get("pilot_mode", "representative")))
             normalized = {
                 "global_guide_ids": guide_ids,
                 "project_id": project_id,
                 "supplementary_guide": supplementary_guide,
                 "source_path": source_path,
                 "auto_extract": auto_extract,
+                "pilot_mode": pilot_mode,
                 "updated_at": int(time.time()),
             }
             atomic_write_json(self.launch_preset_path, normalized)
@@ -1913,6 +1933,7 @@ class TranslatorEngine:
                 "supplementary_guide": "",
                 "source_path": "",
                 "auto_extract": False,
+                "pilot_mode": "representative",
             }
         )
 
@@ -2043,24 +2064,31 @@ class TranslatorEngine:
         rows = []
         for key, info in profiles.items():
             pct_per_100k = float(info.get("pct_per_100k_output", 0.0))
+            pct_7d_per_100k = float(
+                info.get("pct_7d_per_100k_output", round(pct_per_100k / 6.0, 2))
+            )
             est_pct = round(pct_per_100k * (est_output_chars / 100_000.0), 2)
+            est_7d_pct = round(pct_7d_per_100k * (est_output_chars / 100_000.0), 2)
             rows.append(
                 {
                     "profile_key": key,
                     "label": info.get("label", key),
                     "pct_per_100k_output": pct_per_100k,
+                    "pct_7d_per_100k_output": pct_7d_per_100k,
                     "estimated_quota_pct": est_pct,
+                    "estimated_7d_quota_pct": est_7d_pct,
                     "role": info.get("role", ""),
                 }
             )
 
         md_lines = [
-            "| 模型档位 | 预估配额消耗 | 基准 (每10万字输出) | 适用定位 |",
-            "| :--- | :---: | :---: | :--- |",
+            "| 模型档位 | 预估 5H 窗口 | 预估 7D 周额度 | 基准 (5H / 7D 每10万字) | 适用定位 |",
+            "| :--- | :---: | :---: | :---: | :--- |",
         ]
         for r in rows:
             md_lines.append(
-                f"| {r['label']} | ~{r['estimated_quota_pct']}% | {r['pct_per_100k_output']}% | {r['role']} |"
+                f"| {r['label']} | ~{r['estimated_quota_pct']}% | ~{r['estimated_7d_quota_pct']}% "
+                f"| {r['pct_per_100k_output']}% / {r['pct_7d_per_100k_output']}% | {r['role']} |"
             )
 
         return {
@@ -2314,9 +2342,9 @@ class TranslatorEngine:
         style_guide_ids: Optional[List[str]] = None,
         work_project_id: Optional[str] = None,
         glossary_path: Optional[str] = None,
-        target_chars: int = DEFAULT_TARGET_CHARS,
-        max_chars: int = DEFAULT_MAX_CHARS,
-        chunks_per_volume: int = DEFAULT_CHUNKS_PER_VOLUME,
+        target_chars: Optional[int] = None,
+        max_chars: Optional[int] = None,
+        chunks_per_volume: Optional[int] = None,
         source_lang: str = "ja",
         target_lang: str = "zh-CN",
         ui_alive: bool = False,
@@ -2329,6 +2357,21 @@ class TranslatorEngine:
         eff_job_mode = str(job_mode or "agent").strip().lower()
         if eff_job_mode not in ("agent", "external"):
             raise ValueError(f"Unsupported job_mode: {job_mode!r}. Use 'agent' or 'external'.")
+        eff_target_chars = (
+            int(target_chars)
+            if target_chars is not None
+            else (DEFAULT_AGENT_TARGET_CHARS if eff_job_mode == "agent" else DEFAULT_TARGET_CHARS)
+        )
+        eff_max_chars = (
+            int(max_chars)
+            if max_chars is not None
+            else (DEFAULT_AGENT_MAX_CHARS if eff_job_mode == "agent" else DEFAULT_MAX_CHARS)
+        )
+        eff_chunks_per_volume = (
+            int(chunks_per_volume)
+            if chunks_per_volume is not None
+            else DEFAULT_CHUNKS_PER_VOLUME
+        )
         explicit_source = normalize_source_path(source_path)
         consume_source_path = False
 
@@ -2484,9 +2527,9 @@ class TranslatorEngine:
             # 1. Chunking
             chunks = chunk_text(
                 raw_text,
-                target_chars=target_chars,
-                max_chars=max_chars,
-                chunks_per_volume=chunks_per_volume,
+                target_chars=eff_target_chars,
+                max_chars=eff_max_chars,
+                chunks_per_volume=eff_chunks_per_volume,
             )
             speaker_counts = extract_speakers_with_counts(raw_text)
             total_volumes = (max((c["volume_index"] for c in chunks), default=-1) + 1) if chunks else 0
@@ -2498,9 +2541,9 @@ class TranslatorEngine:
                 "total_chars": len(raw_text),
                 "total_chunks": len(chunks),
                 "total_volumes": total_volumes,
-                "target_chars": target_chars,
-                "max_chars": max_chars,
-                "chunks_per_volume": chunks_per_volume,
+                "target_chars": eff_target_chars,
+                "max_chars": eff_max_chars,
+                "chunks_per_volume": eff_chunks_per_volume,
                 "speaker_counts": speaker_counts,
                 "chunks": chunks,
             }
@@ -2960,16 +3003,119 @@ class TranslatorEngine:
 
     # --- Step 2: Pilot Step & Approve Pilot ---
 
+    @staticmethod
+    def _count_dialogue_lines(text: str) -> Tuple[int, int]:
+        """Return (dialogue_lines, non_empty_lines) for deterministic pilot scoring."""
+        lines = text.splitlines()
+        total_lines = 0
+        dlg_lines = 0
+        in_quote = False
+        stack: List[str] = []
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            total_lines += 1
+            next_line = lines[idx + 1] if idx + 1 < len(lines) else None
+            is_dlg = (
+                in_quote
+                or any(q in stripped for q in ("「", "」", "『", "』", "“", "”"))
+                or extract_speaker_from_line(line, next_line) is not None
+            )
+            if is_dlg:
+                dlg_lines += 1
+            _update_quote_stack(stripped, stack)
+            in_quote = bool(stack)
+        return dlg_lines, total_lines
+
+    def _score_chunk_for_pilot(
+        self,
+        chunk: Dict[str, Any],
+        glossary: List[Dict[str, Any]],
+        target_chars: int = 3000,
+    ) -> float:
+        """Deterministic pure-Python pilot scorer combining dialogue ratio, unique speakers, glossary hits, and fullness."""
+        text = str(chunk.get("source_text") or chunk.get("content") or "")
+        char_count = int(chunk.get("char_count") or len(text))
+        if char_count <= 0 or not text.strip():
+            return -100.0
+
+        dlg_lines, total_lines = self._count_dialogue_lines(text)
+        dialogue_ratio = (dlg_lines / total_lines) if total_lines > 0 else float(chunk.get("dialogue_density", 0.0))
+
+        speakers = chunk.get("speakers")
+        if not isinstance(speakers, list):
+            speakers = list(extract_speakers_with_counts(text).keys())
+        unique_speakers = len({str(s).strip() for s in speakers if str(s).strip()})
+
+        matched_glossary = match_glossary_for_chunk(text, glossary or [])
+        glossary_hits = len(matched_glossary)
+
+        eff_target = max(1, int(target_chars or 3000))
+        base_score = (
+            dialogue_ratio * 10.0
+            + min(unique_speakers, 6) * 2.0
+            + min(glossary_hits, 10) * 1.5
+        )
+        if char_count < 0.4 * eff_target:
+            return round(base_score * 0.25 - 5.0, 4)
+        fullness = min(1.0, char_count / eff_target)
+        return round(base_score + fullness * 3.0, 4)
+
+    def _select_pilot_chunks(
+        self,
+        all_chunks: List[Dict[str, Any]],
+        glossary: List[Dict[str, Any]],
+        target_chars: int,
+        mode: str,
+        count: int,
+    ) -> List[Dict[str, Any]]:
+        """Select k pilot chunks using 'representative' (stratified top-scored) or 'sequential' strategy."""
+        n = len(all_chunks)
+        k = max(1, min(int(count or 1), n))
+        eff_mode = _normalize_pilot_mode(mode)
+        if eff_mode == "sequential":
+            return all_chunks[:k]
+
+        scored: List[Tuple[float, int, Dict[str, Any]]] = [
+            (self._score_chunk_for_pilot(c, glossary, target_chars), int(c["index"]), c)
+            for c in all_chunks
+        ]
+        if k == 1:
+            best = min(scored, key=lambda item: (-item[0], item[1]))
+            return [best[2]]
+
+        picked_indices: set[int] = set()
+        selected: List[Dict[str, Any]] = []
+        for seg_idx in range(k):
+            lo = (seg_idx * n) // k
+            hi = ((seg_idx + 1) * n) // k
+            bucket = [scored[pos] for pos in range(lo, hi) if int(scored[pos][2]["index"]) not in picked_indices]
+            if bucket:
+                best = min(bucket, key=lambda item: (-item[0], item[1]))
+                picked_indices.add(best[1])
+                selected.append(best[2])
+
+        if len(selected) < k:
+            for _, idx_val, ch in sorted(scored, key=lambda item: (-item[0], item[1])):
+                if idx_val not in picked_indices:
+                    picked_indices.add(idx_val)
+                    selected.append(ch)
+                    if len(selected) >= k:
+                        break
+
+        return sorted(selected, key=lambda c: int(c["index"]))
+
     def pilot_step(
         self,
         project_id: str,
         chunk_id: Optional[str] = None,
         translated_text: Optional[str] = None,
-        mode: str = "sequential",
+        mode: Optional[str] = None,
         count: int = 3,
         reset: bool = False,
     ) -> Dict[str, Any]:
-        """Single-step piggyback pilot translation for 2-3 chunks."""
+        """Single-step piggyback pilot translation for 1-3 chunks."""
         with self._lock:
             ext_lock = self._check_external_lock_for_agent(project_id)
             if ext_lock is not None:
@@ -2982,15 +3128,30 @@ class TranslatorEngine:
 
             # Select pilot chunks if not set or reset requested
             if reset or not checkpoint.get("pilot_chunk_ids"):
-                k = max(1, min(count, len(all_chunks)))
-                if mode == "high_dialogue":
-                    ranked = sorted(
-                        all_chunks,
-                        key=lambda c: (-float(c.get("dialogue_density", 0.0)), int(c["index"])),
-                    )
-                    selected = sorted(ranked[:k], key=lambda c: int(c["index"]))
-                else:
-                    selected = all_chunks[:k]
+                if reset:
+                    for old_cid in list(checkpoint.get("pilot_chunk_ids") or []):
+                        old_key = str(old_cid)
+                        if old_key in checkpoint.get("chunks", {}):
+                            if checkpoint["chunks"][old_key].get("status") != "done_external":
+                                checkpoint["chunks"][old_key]["status"] = "pending"
+                                checkpoint["chunks"][old_key]["text"] = ""
+                                checkpoint["chunks"][old_key]["reason"] = ""
+                    checkpoint["exemplar_chunk_id"] = ""
+                    checkpoint["exemplar_manual"] = False
+                    if p["exemplar_preview"].exists():
+                        try:
+                            p["exemplar_preview"].unlink()
+                        except OSError:
+                            pass
+
+                raw_mode = mode if (mode is not None and str(mode).strip() != "") else self.get_launch_preset().get("pilot_mode", "representative")
+                selected = self._select_pilot_chunks(
+                    all_chunks=all_chunks,
+                    glossary=rules.get("glossary", []),
+                    target_chars=int(chunks_doc.get("target_chars") or 3000),
+                    mode=str(raw_mode),
+                    count=count,
+                )
                 checkpoint["pilot_chunk_ids"] = [c["chunk_id"] for c in selected]
                 checkpoint["stage"] = "piloting"
                 if reset:
@@ -2998,6 +3159,7 @@ class TranslatorEngine:
                         if cid in checkpoint["chunks"]:
                             checkpoint["chunks"][cid]["status"] = "pending"
                             checkpoint["chunks"][cid]["text"] = ""
+                            checkpoint["chunks"][cid]["reason"] = ""
 
             # Normalize chunk_id so empty string "" is treated identically to None
             norm_chunk_id = (
@@ -3110,21 +3272,118 @@ class TranslatorEngine:
             "has_anchors": exp["anchored_chunks"] > 0,
         }
 
-    def approve_pilot(self, project_id: str, fetch_next: bool = False) -> Dict[str, Any]:
-        """Promote all pilot_pending chunks to done (zero waste), optionally fetch next chunk or auto-export."""
+    def set_exemplar_chunk(self, project_id: str, chunk_id: str) -> Dict[str, Any]:
+        """Manually lock a translated chunk (done/done_external/pilot_pending) as the project exemplar."""
+        cid = str(chunk_id or "").strip()
+        if not cid:
+            raise ValueError("chunk_id cannot be empty.")
+        with self._lock:
+            p = self._paths(project_id)
+            _, checkpoint, _ = self._load_project_docs(project_id)
+            cp_chunks = checkpoint.get("chunks", {})
+            if cid not in cp_chunks:
+                raise ValueError(f"Chunk '{cid}' not found in project '{project_id}'.")
+            entry = cp_chunks[cid]
+            st = str(entry.get("status") or "")
+            if st not in ("done", "done_external", "pilot_pending"):
+                raise ValueError(f"Chunk '{cid}' status '{st}' cannot be set as exemplar (requires done/done_external/pilot_pending).")
+            cleaned = str(entry.get("text") or "").strip()
+            if not cleaned:
+                raise ValueError(f"Chunk '{cid}' has empty translation.")
+
+            checkpoint["exemplar_chunk_id"] = cid
+            checkpoint["exemplar_manual"] = True
+            atomic_write_json(p["checkpoint"], checkpoint)
+            atomic_write_text(p["exemplar_preview"], cleaned)
+            return {
+                "saved": True,
+                "project_id": project_id,
+                "exemplar_chunk_id": cid,
+                "exemplar_manual": True,
+                "preview_path": str(p["exemplar_preview"]),
+            }
+
+    def _is_valid_exemplar_entry(self, checkpoint: Dict[str, Any], cid: str) -> bool:
+        entry = (checkpoint.get("chunks") or {}).get(str(cid))
+        if not isinstance(entry, dict):
+            return False
+        if str(entry.get("status") or "") not in ("done", "done_external", "pilot_pending"):
+            return False
+        return bool(str(entry.get("text") or "").strip())
+
+    def approve_pilot(
+        self,
+        project_id: str,
+        fetch_next: bool = False,
+        exemplar_chunk_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Promote all pilot_pending chunks to done (zero waste), lock exemplar chunk, optionally fetch next or auto-export."""
         with self._lock:
             ext_lock = self._check_external_lock_for_agent(project_id)
             if ext_lock is not None:
                 return ext_lock
             p = self._paths(project_id)
             chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
+            cp_chunks = checkpoint.get("chunks", {})
+
+            valid_pilot_cids: List[str] = []
+            for pcid in (checkpoint.get("pilot_chunk_ids") or []):
+                s_cid = str(pcid)
+                if self._is_valid_exemplar_entry(checkpoint, s_cid):
+                    valid_pilot_cids.append(s_cid)
+
             promoted: List[str] = []
             now = int(time.time())
-            for cid, entry in checkpoint.get("chunks", {}).items():
+            for cid, entry in cp_chunks.items():
                 if entry.get("status") == "pilot_pending":
                     entry["status"] = "done"
                     entry["updated_at"] = now
                     promoted.append(cid)
+
+            # Lock exemplar chunk by priority: manual > single_pilot > auto_scored
+            req_ex = str(exemplar_chunk_id or "").strip()
+            existing_ex = str(checkpoint.get("exemplar_chunk_id") or "").strip()
+            locked_ex_cid = ""
+            ex_source = ""
+            if req_ex:
+                if not self._is_valid_exemplar_entry(checkpoint, req_ex):
+                    raise ValueError(f"Requested exemplar_chunk_id '{req_ex}' is invalid or has no translation.")
+                locked_ex_cid = req_ex
+                checkpoint["exemplar_manual"] = True
+                ex_source = "manual"
+            elif checkpoint.get("exemplar_manual") and existing_ex and self._is_valid_exemplar_entry(checkpoint, existing_ex):
+                locked_ex_cid = existing_ex
+                ex_source = "manual"
+            elif len(valid_pilot_cids) == 1:
+                locked_ex_cid = valid_pilot_cids[0]
+                checkpoint["exemplar_manual"] = False
+                ex_source = "single_pilot"
+            elif len(valid_pilot_cids) >= 2:
+                chunk_map = {str(c["chunk_id"]): c for c in chunks_doc.get("chunks", [])}
+                target_chars = int(chunks_doc.get("target_chars") or 3000)
+                glossary = rules.get("glossary", [])
+                best_pair = None
+                for vcid in valid_pilot_cids:
+                    ch_meta = chunk_map.get(vcid) or {
+                        "chunk_id": vcid,
+                        "index": int(vcid) if vcid.isdigit() else 0,
+                        "source_text": self._get_chunk_source_text(chunks_doc, checkpoint, vcid),
+                    }
+                    sc = self._score_chunk_for_pilot(ch_meta, glossary, target_chars)
+                    idx_num = int(ch_meta.get("index", 0))
+                    cand = (-sc, idx_num, vcid)
+                    if best_pair is None or cand < best_pair:
+                        best_pair = cand
+                if best_pair is not None:
+                    locked_ex_cid = best_pair[2]
+                    checkpoint["exemplar_manual"] = False
+                    ex_source = "auto_scored"
+
+            if locked_ex_cid:
+                checkpoint["exemplar_chunk_id"] = locked_ex_cid
+                ex_text = str(cp_chunks[locked_ex_cid].get("text") or "").strip()
+                if ex_text:
+                    atomic_write_text(p["exemplar_preview"], ex_text)
 
             leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
             pending_leaves = [lf for lf in leaves if lf["state"].get("status") in ("pending", "retry_pending")]
@@ -3138,6 +3397,8 @@ class TranslatorEngine:
             res: Dict[str, Any] = {
                 "project_id": project_id,
                 "promoted_chunk_ids": promoted,
+                "exemplar_chunk_id": locked_ex_cid,
+                "exemplar_selection_source": ex_source,
                 "stage": checkpoint["stage"],
                 "total_chunks": len(leaves),
                 "remaining_pending_count": remaining_pending,
@@ -3187,6 +3448,175 @@ class TranslatorEngine:
 
     # --- Step 3: Single-Track Volume Relay (translate_step) ---
 
+    @staticmethod
+    def _best_dialogue_window_start(lines: List[str], max_chars: int) -> int:
+        """Find starting line index maximizing dialogue density within a max_chars line window."""
+        n = len(lines)
+        if n <= 1:
+            return 0
+        best_score = -1.0
+        best_start = 0
+        for start in range(n):
+            acc_len = 0
+            dlg = 0
+            cnt = 0
+            for pos in range(start, n):
+                ln = lines[pos]
+                add_len = len(ln) + (1 if pos > start else 0)
+                if pos > start and acc_len + add_len > max_chars:
+                    break
+                acc_len += add_len
+                if ln.strip():
+                    cnt += 1
+                    nxt = lines[pos + 1] if pos + 1 < n else None
+                    if (
+                        any(q in ln for q in ("「", "」", "『", "』", "“", "”"))
+                        or extract_speaker_from_line(ln, nxt) is not None
+                    ):
+                        dlg += 1
+            if cnt == 0:
+                continue
+            score = dlg * 2.0 + (dlg / cnt) * 3.0 + min(acc_len, max_chars) / max(1, max_chars)
+            if score > best_score:
+                best_score = score
+                best_start = start
+        return best_start
+
+    @staticmethod
+    def _slice_lines_within_limit(lines: List[str], start: int, max_chars: int) -> Tuple[str, int]:
+        """Join complete lines starting at `start` up to `max_chars`; return (text, line_count)."""
+        if not lines:
+            return "", 0
+        s = max(0, min(start, len(lines) - 1))
+        picked: List[str] = []
+        cur_len = 0
+        for pos in range(s, len(lines)):
+            ln = lines[pos]
+            add_len = len(ln) + (1 if picked else 0)
+            if picked and cur_len + add_len > max_chars:
+                break
+            picked.append(ln)
+            cur_len += add_len
+        out = "\n".join(picked)
+        if len(out) > max_chars:
+            out = out[:max_chars]
+        return out, len(picked)
+
+    def _build_compact_exemplar_for_agent(
+        self,
+        chunks_doc: Dict[str, Any],
+        checkpoint: Dict[str, Any],
+        max_chars: int = 1400,
+    ) -> Optional[Dict[str, Any]]:
+        """Build line-aligned compact exemplar excerpt for first-turn subagent injection."""
+        ex_cid = str(checkpoint.get("exemplar_chunk_id") or "").strip()
+        if not ex_cid:
+            return None
+        entry = (checkpoint.get("chunks") or {}).get(ex_cid)
+        if not isinstance(entry, dict):
+            return None
+        dst_text = str(entry.get("text") or "").strip()
+        if not dst_text:
+            return None
+        src_text = self._get_chunk_source_text(chunks_doc, checkpoint, ex_cid).strip()
+        if not src_text:
+            return None
+
+        if len(src_text) <= max_chars and len(dst_text) <= max_chars:
+            return {
+                "chunk_id": ex_cid,
+                "source_excerpt": src_text,
+                "translated_excerpt": dst_text,
+                "truncated": False,
+            }
+
+        src_lines = src_text.splitlines()
+        dst_lines = dst_text.splitlines()
+        start_src = self._best_dialogue_window_start(src_lines, max_chars)
+
+        if len(src_lines) == len(dst_lines) and len(src_lines) > 0:
+            s_picked: List[str] = []
+            d_picked: List[str] = []
+            s_len = 0
+            d_len = 0
+            for pos in range(start_src, len(src_lines)):
+                sl = src_lines[pos]
+                dl = dst_lines[pos]
+                add_s = len(sl) + (1 if s_picked else 0)
+                add_d = len(dl) + (1 if d_picked else 0)
+                if s_picked and (s_len + add_s > max_chars or d_len + add_d > max_chars):
+                    break
+                s_picked.append(sl)
+                d_picked.append(dl)
+                s_len += add_s
+                d_len += add_d
+            src_out = "\n".join(s_picked)[:max_chars]
+            dst_out = "\n".join(d_picked)[:max_chars]
+        else:
+            src_out, _ = self._slice_lines_within_limit(src_lines, start_src, max_chars)
+            ratio = start_src / max(1, len(src_lines))
+            start_dst = min(max(0, int(round(ratio * len(dst_lines)))), max(0, len(dst_lines) - 1))
+            dst_out, _ = self._slice_lines_within_limit(dst_lines, start_dst, max_chars)
+
+        return {
+            "chunk_id": ex_cid,
+            "source_excerpt": src_out,
+            "translated_excerpt": dst_out,
+            "truncated": True,
+        }
+
+    def _record_agent_audit_step(
+        self,
+        checkpoint: Dict[str, Any],
+        volume_index: int,
+        *,
+        is_first_call: bool,
+        prefix_chars: int = 0,
+        submitted_src_chars: int = 0,
+        submitted_dst_chars: int = 0,
+        now_ts: Optional[int] = None,
+    ) -> None:
+        """Update Scheme-A deterministic per-volume agent_audit telemetry in checkpoint."""
+        ts = int(now_ts if now_ts is not None else time.time())
+        audit = checkpoint.setdefault("agent_audit", {})
+        volumes = audit.setdefault("volumes", {})
+        vkey = str(int(volume_index))
+        vol = volumes.get(vkey)
+        if not isinstance(vol, dict):
+            vol = {
+                "volume_index": int(volume_index),
+                "started_at": ts,
+                "finished_at": ts,
+                "prefix_chars": 0,
+                "step_calls": 0,
+                "chunk_count": 0,
+                "source_chars": 0,
+                "translated_chars": 0,
+            }
+            volumes[vkey] = vol
+        if not vol.get("started_at"):
+            vol["started_at"] = ts
+        if is_first_call and prefix_chars > 0:
+            vol["prefix_chars"] = max(int(vol.get("prefix_chars") or 0), int(prefix_chars))
+        vol["step_calls"] = int(vol.get("step_calls") or 0) + 1
+        if submitted_src_chars > 0 or submitted_dst_chars > 0:
+            vol["chunk_count"] = int(vol.get("chunk_count") or 0) + 1
+            vol["source_chars"] = int(vol.get("source_chars") or 0) + int(submitted_src_chars)
+            vol["translated_chars"] = int(vol.get("translated_chars") or 0) + int(submitted_dst_chars)
+        vol["finished_at"] = max(int(vol.get("finished_at") or ts), ts)
+
+        # Deterministic Scheme-A token estimates
+        n_calls = max(1, int(vol["step_calls"]))
+        p_chars = int(vol.get("prefix_chars") or 0)
+        prefix_tok = max(0, int(round(p_chars * 0.7)))
+        done_cnt = max(0, int(vol["chunk_count"]))
+        total_body_chars = int(vol["source_chars"]) + int(vol["translated_chars"])
+        avg_turn_tok = int(round((total_body_chars * 0.75) / done_cnt)) if done_cnt > 0 else 2200
+        vol["estimated_peak_context_tokens"] = prefix_tok + n_calls * avg_turn_tok
+        vol["estimated_total_input_tokens"] = n_calls * prefix_tok + avg_turn_tok * n_calls * (n_calls + 1) // 2
+        vol["estimated_output_tokens"] = int(round(int(vol["translated_chars"]) * 0.75))
+        vol["duration_sec"] = max(0, int(vol["finished_at"]) - int(vol["started_at"]))
+
     def translate_step(
         self,
         project_id: str,
@@ -3213,9 +3643,13 @@ class TranslatorEngine:
             )
 
             last_eval = None
+            submitted_src_chars = 0
+            submitted_dst_chars = 0
             if norm_chunk_id is not None and translated_text is not None:
                 cid = norm_chunk_id
                 src_text = self._get_chunk_source_text(chunks_doc, checkpoint, cid)
+                submitted_src_chars = len(src_text)
+                submitted_dst_chars = len(translated_text)
                 ev = evaluate_translation(src_text, translated_text)
                 entry = checkpoint["chunks"][cid]
                 entry["status"] = ev["status"]
@@ -3232,6 +3666,28 @@ class TranslatorEngine:
                 }
                 if ev["reason"]:
                     last_eval["reason"] = ev["reason"]
+
+            now_ts = int(time.time())
+            is_first_call = norm_chunk_id is None and include_style_guide
+            guide_text_for_first = ""
+            exemplar_payload: Optional[Dict[str, Any]] = None
+            prefix_chars = 0
+            if is_first_call:
+                guide_text_for_first = p["style_guide"].read_text(encoding="utf-8") if p["style_guide"].exists() else ""
+                exemplar_payload = self._build_compact_exemplar_for_agent(chunks_doc, checkpoint)
+                prefix_chars = len(guide_text_for_first)
+                if exemplar_payload is not None:
+                    prefix_chars += len(exemplar_payload["source_excerpt"]) + len(exemplar_payload["translated_excerpt"])
+
+            self._record_agent_audit_step(
+                checkpoint,
+                volume_index,
+                is_first_call=is_first_call,
+                prefix_chars=prefix_chars,
+                submitted_src_chars=submitted_src_chars,
+                submitted_dst_chars=submitted_dst_chars,
+                now_ts=now_ts,
+            )
 
             leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
             vol_leaves = [lf for lf in leaves if int(lf["volume_index"]) == int(volume_index)]
@@ -3270,7 +3726,6 @@ class TranslatorEngine:
 
             next_cid = next_leaf["chunk_id"]
             next_state = checkpoint["chunks"][next_cid]
-            now_ts = int(time.time())
             next_state["status"] = "in_progress"
             next_state["updated_at"] = now_ts
             self._agent_activity[project_id] = {
@@ -3302,9 +3757,11 @@ class TranslatorEngine:
                 res["harmless_hint"] = True
             if last_eval is not None:
                 res["last_eval"] = last_eval
-            if norm_chunk_id is None and include_style_guide:
-                res["style_guide_md"] = p["style_guide"].read_text(encoding="utf-8") if p["style_guide"].exists() else ""
+            if is_first_call:
+                res["style_guide_md"] = guide_text_for_first
                 res["style_guide_path"] = str(p["style_guide"])
+                if exemplar_payload is not None:
+                    res["exemplar"] = exemplar_payload
             return res
 
     # --- Status, Self-Healing & Job Listing ---
@@ -3575,6 +4032,239 @@ class TranslatorEngine:
                 "remaining": len(self.list_jobs()),
             }
 
+    @staticmethod
+    def _parse_ledger_ts(rec: Dict[str, Any]) -> Optional[float]:
+        """Parse timestamp (ms or s) or ISO created_at from a ledger call record into Unix seconds."""
+        raw_ts = rec.get("timestamp")
+        if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+            val = float(raw_ts)
+            return val / 1000.0 if val > 1e11 else val
+        created_at = str(rec.get("created_at") or "").strip()
+        if created_at:
+            try:
+                return datetime.fromisoformat(created_at.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+        return None
+
+    def _collect_antigravity_ledger_audit(
+        self,
+        project_id: str,
+        checkpoint: Dict[str, Any],
+        agy_root: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Build hybrid per-volume agent_audit combining Scheme-A estimates with read-only local ledger upgrades."""
+        audit_doc = checkpoint.get("agent_audit") if isinstance(checkpoint, dict) else {}
+        est_vols = (audit_doc.get("volumes") if isinstance(audit_doc, dict) else {}) or {}
+        if not isinstance(est_vols, dict):
+            est_vols = {}
+
+        root = agy_root if agy_root is not None else getattr(self, "_agy_root_override", None)
+        if root is None:
+            root = Path.home() / ".gemini" / "antigravity"
+        else:
+            root = Path(root)
+
+        ledger_by_vol: Dict[int, Dict[str, Any]] = {}
+        try:
+            brain_dir = root / "brain"
+            ledgers_dir = root / "account_ledgers"
+            if brain_dir.is_dir() and ledgers_dir.is_dir():
+                vol_re = re.compile(r"Volume\s+(\d+)\s+Translator", re.IGNORECASE)
+                short_tag = f"[{project_id[:12]}]"
+                # candidates_by_vol[v_idx] = list of (cascade_id, is_tagged)
+                candidates_by_vol: Dict[int, List[Tuple[str, bool]]] = {}
+                all_cids: set[str] = set()
+
+                for sf in brain_dir.glob("*/.system_generated/subagents/*.json"):
+                    try:
+                        sdoc = json.loads(sf.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    if not isinstance(sdoc, dict):
+                        continue
+                    cid = str(sdoc.get("conversationId") or sf.stem).strip()
+                    if not cid:
+                        continue
+                    desc_obj = sdoc.get("subagentDescriptor")
+                    desc_text = (
+                        desc_obj
+                        if isinstance(desc_obj, str)
+                        else json.dumps(desc_obj, ensure_ascii=False)
+                    )
+                    m = vol_re.search(desc_text)
+                    if not m:
+                        continue
+                    v_idx = int(m.group(1))
+                    is_tagged = (short_tag in desc_text) or (project_id in desc_text)
+                    candidates_by_vol.setdefault(v_idx, []).append((cid, is_tagged))
+                    all_cids.add(cid)
+
+                if all_cids:
+                    calls_by_cid: Dict[str, List[Dict[str, Any]]] = {}
+                    for lf in sorted(ledgers_dir.glob("acct_*.json")):
+                        try:
+                            ldoc = json.loads(lf.read_text(encoding="utf-8"))
+                        except Exception:
+                            continue
+                        if not isinstance(ldoc, dict):
+                            continue
+                        calls = ldoc.get("calls")
+                        if not isinstance(calls, dict):
+                            continue
+                        for rec in calls.values():
+                            if not isinstance(rec, dict):
+                                continue
+                            if rec.get("isEstimated") is not False:
+                                continue
+                            rcid = str(rec.get("cascadeId") or "").strip()
+                            if rcid in all_cids:
+                                calls_by_cid.setdefault(rcid, []).append(rec)
+
+                    for v_idx, cand_list in candidates_by_vol.items():
+                        tagged_rows: List[Dict[str, Any]] = []
+                        for cid, is_tagged in cand_list:
+                            if is_tagged and cid in calls_by_cid:
+                                tagged_rows.extend(calls_by_cid[cid])
+
+                        chosen_rows = tagged_rows
+                        if not chosen_rows:
+                            est_info = est_vols.get(str(v_idx))
+                            if isinstance(est_info, dict) and est_info.get("started_at"):
+                                win_lo = float(est_info["started_at"]) - 60.0
+                                win_hi = float(est_info.get("finished_at") or est_info["started_at"]) + 180.0
+                                for cid, is_tagged in cand_list:
+                                    if is_tagged or cid not in calls_by_cid:
+                                        continue
+                                    rows = calls_by_cid[cid]
+                                    ts_list = [t for t in (self._parse_ledger_ts(r) for r in rows) if t is not None]
+                                    if ts_list and all(win_lo <= t <= win_hi for t in ts_list):
+                                        chosen_rows.extend(rows)
+
+                        if chosen_rows:
+                            in_tok = sum(int(r.get("inputTokens") or 0) for r in chosen_rows)
+                            cache_tok = sum(int(r.get("cacheReadTokens") or 0) for r in chosen_rows)
+                            out_tok = sum(int(r.get("outputTokens") or 0) for r in chosen_rows)
+                            think_tok = sum(int(r.get("thinkingTokens") or 0) for r in chosen_rows)
+                            tot_tok = sum(int(r.get("totalTokens") or 0) for r in chosen_rows)
+                            if tot_tok <= 0:
+                                tot_tok = in_tok + cache_tok + out_tok + think_tok
+                            peak_ctx = max(
+                                int(r.get("inputTokens") or 0) + int(r.get("cacheReadTokens") or 0)
+                                for r in chosen_rows
+                            )
+                            denom = in_tok + cache_tok
+                            hit_rate = round(cache_tok / denom, 4) if denom > 0 else 0.0
+                            cost_usd = round(sum(float(r.get("costUSD") or 0.0) for r in chosen_rows), 6)
+                            ts_vals = [t for t in (self._parse_ledger_ts(r) for r in chosen_rows) if t is not None]
+                            sum_dur = sum(float(r.get("durationSec") or 0.0) for r in chosen_rows)
+                            span_dur = (max(ts_vals) - min(ts_vals)) if len(ts_vals) >= 2 else 0.0
+                            dur_sec = round(max(span_dur, sum_dur), 1)
+                            model_label = ""
+                            for r in reversed(chosen_rows):
+                                ml = str(r.get("modelLabel") or r.get("model") or "").strip()
+                                if ml:
+                                    model_label = ml
+                                    break
+                            ledger_by_vol[v_idx] = {
+                                "model_label": model_label or "Antigravity Subagent",
+                                "call_count": len(chosen_rows),
+                                "peak_context_tokens": peak_ctx,
+                                "input_tokens": in_tok,
+                                "cache_read_tokens": cache_tok,
+                                "cache_hit_rate": hit_rate,
+                                "output_tokens": out_tok,
+                                "thinking_tokens": think_tok,
+                                "total_tokens": tot_tok,
+                                "cost_usd": cost_usd,
+                                "duration_sec": dur_sec,
+                            }
+        except Exception:
+            ledger_by_vol = {}
+
+        all_v_indices = sorted(
+            {int(k) for k in est_vols.keys() if str(k).lstrip("-").isdigit()}
+            | set(ledger_by_vol.keys())
+        )
+        volumes_out: List[Dict[str, Any]] = []
+        for v_idx in all_v_indices:
+            est = est_vols.get(str(v_idx)) if isinstance(est_vols.get(str(v_idx)), dict) else {}
+            led = ledger_by_vol.get(v_idx)
+            chunk_cnt = int(est.get("chunk_count") or 0)
+            if led is not None:
+                volumes_out.append(
+                    {
+                        "volume_index": v_idx,
+                        "source": "ledger",
+                        "model_label": led["model_label"],
+                        "chunk_count": chunk_cnt,
+                        "call_count": led["call_count"],
+                        "peak_context_tokens": led["peak_context_tokens"],
+                        "input_tokens": led["input_tokens"],
+                        "cache_read_tokens": led["cache_read_tokens"],
+                        "cache_hit_rate": led["cache_hit_rate"],
+                        "output_tokens": led["output_tokens"],
+                        "thinking_tokens": led["thinking_tokens"],
+                        "total_tokens": led["total_tokens"],
+                        "cost_usd": led["cost_usd"],
+                        "duration_sec": led["duration_sec"],
+                    }
+                )
+            elif est:
+                est_in = int(est.get("estimated_total_input_tokens") or 0)
+                est_out = int(est.get("estimated_output_tokens") or 0)
+                volumes_out.append(
+                    {
+                        "volume_index": v_idx,
+                        "source": "estimated",
+                        "model_label": "估算（本地模型）",
+                        "chunk_count": chunk_cnt,
+                        "call_count": int(est.get("step_calls") or 0),
+                        "peak_context_tokens": int(est.get("estimated_peak_context_tokens") or 0),
+                        "input_tokens": est_in,
+                        "cache_read_tokens": 0,
+                        "cache_hit_rate": 0.0,
+                        "output_tokens": est_out,
+                        "thinking_tokens": 0,
+                        "total_tokens": est_in + est_out,
+                        "cost_usd": 0.0,
+                        "duration_sec": int(est.get("duration_sec") or 0),
+                    }
+                )
+
+        sources = {v["source"] for v in volumes_out}
+        if not sources:
+            overall_source = "estimated"
+        elif sources == {"ledger"}:
+            overall_source = "ledger"
+        elif sources == {"estimated"}:
+            overall_source = "estimated"
+        else:
+            overall_source = "mixed"
+
+        tot_in = sum(v["input_tokens"] for v in volumes_out)
+        tot_cache = sum(v["cache_read_tokens"] for v in volumes_out)
+        tot_denom = tot_in + tot_cache
+        totals = {
+            "volume_count": len(volumes_out),
+            "chunk_count": sum(v["chunk_count"] for v in volumes_out),
+            "call_count": sum(v["call_count"] for v in volumes_out),
+            "peak_context_tokens": max((v["peak_context_tokens"] for v in volumes_out), default=0),
+            "input_tokens": tot_in,
+            "cache_read_tokens": tot_cache,
+            "cache_hit_rate": round(tot_cache / tot_denom, 4) if tot_denom > 0 else 0.0,
+            "output_tokens": sum(v["output_tokens"] for v in volumes_out),
+            "thinking_tokens": sum(v["thinking_tokens"] for v in volumes_out),
+            "total_tokens": sum(v["total_tokens"] for v in volumes_out),
+            "cost_usd": round(sum(float(v["cost_usd"]) for v in volumes_out), 6),
+            "duration_sec": round(sum(float(v["duration_sec"]) for v in volumes_out), 1),
+        }
+        return {
+            "source": overall_source,
+            "totals": totals,
+            "volumes": volumes_out,
+        }
+
     def get_job_detail(self, project_id: str) -> Dict[str, Any]:
         """Detailed job payload for the MCP App sidebar UI."""
         with self._lock:
@@ -3601,6 +4291,7 @@ class TranslatorEngine:
                 )
             active_task = self._get_active_task_summary(project_id)
             active_agent = self._get_active_agent_summary(project_id)
+            agent_audit = self._collect_antigravity_ledger_audit(project_id, checkpoint)
             return {
                 **status,
                 "job_mode": self._infer_job_mode(checkpoint),
@@ -3609,6 +4300,7 @@ class TranslatorEngine:
                 "has_active_external_task": active_task is not None,
                 "active_agent_task": active_agent,
                 "has_active_agent_task": active_agent is not None,
+                "agent_audit": agent_audit,
                 "quota_estimate": self.estimate_gemini4_quota(int(chunks_doc.get("total_chars", 0))),
                 "chunks": chunk_items,
                 "rules_summary": {
@@ -3725,6 +4417,7 @@ class TranslatorEngine:
             counts = {
                 "pending": 0,
                 "running": 0,
+                "pilot_pending": 0,
                 "done": 0,
                 "exemplar": 0,
                 "abnormal": 0,
@@ -3748,6 +4441,8 @@ class TranslatorEngine:
 
                 if is_running:
                     counts["running"] += 1
+                elif raw_status == "pilot_pending":
+                    counts["pilot_pending"] += 1
                 elif raw_status in ("done", "done_external"):
                     counts["done"] += 1
                 elif raw_status in ("suspect", "refused", "blocked") or is_api_err_pending:

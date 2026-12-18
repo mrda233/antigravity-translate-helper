@@ -4481,5 +4481,388 @@ class TestJobModeAndMutualExclusion(unittest.TestCase):
         self.engine.wait_external_task(ok_ext_b["task_id"], timeout=5.0)
 
 
+class TestV150PilotExemplarAndAgentAudit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name) / "PLUGIN_DATA"
+        self.engine = translator_engine.TranslatorEngine(data_dir=self.data_dir)
+        self.src_dir = Path(self.tmp.name) / "src"
+        self.src_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_dual_pilot_sampling_representative_sequential_and_preset(self):
+        default_preset = self.engine.get_launch_preset()
+        self.assertEqual(default_preset["pilot_mode"], "representative")
+        saved_seq = self.engine.save_launch_preset({"pilot_mode": "sequential"})
+        self.assertEqual(saved_seq["pilot_mode"], "sequential")
+        self.assertEqual(self.engine.get_launch_preset()["pilot_mode"], "sequential")
+        self.engine.save_launch_preset({"pilot_mode": "representative"})
+
+        # Build 6 chunks across sections: #0 short narration fragment, #1 & #4 rich multi-speaker dialogue + glossary
+        c0 = "夜が明けた。静かな朝だった。"
+        c1 = "\n".join([
+            "【妃愛】\n「お兄ちゃん、魔導書の件なんだけどさ！」",
+            "【華乃】\n「先輩、それって学園の禁忌ですよっ。」",
+            "【妃愛】\n「大丈夫だよ、お兄ちゃんなら！」",
+        ] * 4)
+        c2 = ("風が校庭を吹き抜けていく。誰もいない廊下に足音が響く。" * 5)
+        c3 = ("図書館の時計が正午を告げた。窓の外では雲が流れている。" * 5)
+        c4 = "\n".join([
+            "【華乃】\n「先輩、生徒会室の鍵を持ってきました！」",
+            "【妃愛】\n「お兄ちゃん、魔法陣の準備はバッチリだよ！」",
+            "【先生】\n「二人とも、魔導書は慎重に扱いなさい。」",
+        ] * 4)
+        c5 = "そして放課後になった。"
+
+        chunks = [
+            {
+                "chunk_id": str(i),
+                "index": i,
+                "volume_index": 0,
+                "char_start": 0,
+                "char_end": len(txt),
+                "char_count": len(txt),
+                "dialogue_density": translator_engine.compute_dialogue_density(txt),
+                "speakers": list(translator_engine.extract_speakers_with_counts(txt).keys()),
+                "source_text": txt,
+            }
+            for i, txt in enumerate([c0, c1, c2, c3, c4, c5])
+        ]
+        glossary = [
+            {"src": "お兄ちゃん", "dst": "哥哥"},
+            {"src": "魔導書", "dst": "魔导书"},
+            {"src": "魔法陣", "dst": "魔法阵"},
+        ]
+
+        # Fragment c0 must score significantly lower than representative dialogue chunks c1/c4
+        s0 = self.engine._score_chunk_for_pilot(chunks[0], glossary, target_chars=300)
+        s1 = self.engine._score_chunk_for_pilot(chunks[1], glossary, target_chars=300)
+        s2 = self.engine._score_chunk_for_pilot(chunks[2], glossary, target_chars=300)
+        self.assertLess(s0, s2)
+        self.assertGreater(s1, s2)
+
+        # Stratified representative selection across 2 buckets picks both #1 and #4
+        rep_2 = self.engine._select_pilot_chunks(chunks, glossary, target_chars=300, mode="representative", count=2)
+        self.assertEqual([c["chunk_id"] for c in rep_2], ["1", "4"])
+
+        # Backward-compatible alias 'high_dialogue' behaves identically to 'representative'
+        hd_2 = self.engine._select_pilot_chunks(chunks, glossary, target_chars=300, mode="high_dialogue", count=2)
+        self.assertEqual([c["chunk_id"] for c in hd_2], ["1", "4"])
+
+        # Sequential picks from #0
+        seq_2 = self.engine._select_pilot_chunks(chunks, glossary, target_chars=300, mode="sequential", count=2)
+        self.assertEqual([c["chunk_id"] for c in seq_2], ["0", "1"])
+
+    def test_agent_exemplar_lifecycle_reset_and_first_turn_injection(self):
+        # 1. Multi-chunk file (> 1400 chars in each chunk so exemplar truncation by line alignment is exercised)
+        para_dlg = (
+            "【妃愛】\n「お兄ちゃん、今日こそ学園祭の買い出しに行く約束だよ！」\n"
+            "【華乃】\n「先輩、予算表と買い物リストを預かってきました。」\n"
+        )
+        long_chunk_a = "静かな朝の廊下。\n" + (para_dlg * 20)
+        long_chunk_b = "放課後の教室。\n" + (para_dlg * 20)
+        src_file = self.src_dir / "long_novel.txt"
+        src_file.write_text("\n\n".join([long_chunk_a, long_chunk_b, long_chunk_a, long_chunk_b]), encoding="utf-8")
+
+        self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_ex_life",
+            guide_text="# 权威规范\n妃愛称主角为哥哥。",
+            target_chars=1800,
+            max_chars=2600,
+            chunks_per_volume=10,
+        )
+
+        # Single pilot -> approve_pilot defaults to single_pilot
+        p0 = self.engine.pilot_step("job_ex_life", mode="sequential", count=1)
+        cid0 = p0["chunk_id"]
+        tr0 = p0["source_text"].replace("お兄ちゃん", "哥哥").replace("先輩", "学长")
+        self.engine.pilot_step("job_ex_life", chunk_id=cid0, translated_text=tr0)
+        app1 = self.engine.approve_pilot("job_ex_life")
+        self.assertEqual(app1["exemplar_chunk_id"], cid0)
+        self.assertEqual(app1["exemplar_selection_source"], "single_pilot")
+        self.assertTrue(self.engine._paths("job_ex_life")["exemplar_preview"].exists())
+
+        # Reset pilot -> clears old exemplar_chunk_id, exemplar_manual, and removes old exemplar_preview.txt
+        p_reset = self.engine.pilot_step("job_ex_life", mode="representative", count=2, reset=True)
+        cp_after_reset = translator_engine.read_json(self.engine._paths("job_ex_life")["checkpoint"])
+        self.assertEqual(cp_after_reset.get("exemplar_chunk_id"), "")
+        self.assertFalse(cp_after_reset.get("exemplar_manual"))
+        self.assertFalse(self.engine._paths("job_ex_life")["exemplar_preview"].exists())
+
+        # Complete 2 pilot chunks, then test manual set_exemplar_chunk priority
+        pilot_ids = list(p_reset["pilot_chunk_ids"])
+        self.assertEqual(len(pilot_ids), 2)
+        cur = p_reset
+        while cur.get("next_action") == "translate_pilot":
+            cur_cid = cur["chunk_id"]
+            cur = self.engine.pilot_step(
+                "job_ex_life",
+                chunk_id=cur_cid,
+                translated_text=cur["source_text"].replace("お兄ちゃん", "哥哥").replace("先輩", "学长"),
+            )
+        self.assertEqual(cur["next_action"], "pilot_ready_for_review")
+
+        # Auto-scored path (before manual lock) vs manual set_exemplar_chunk
+        set_res = self.engine.set_exemplar_chunk("job_ex_life", pilot_ids[1])
+        self.assertTrue(set_res["saved"])
+        self.assertEqual(set_res["exemplar_chunk_id"], pilot_ids[1])
+
+        app2 = self.engine.approve_pilot("job_ex_life")
+        self.assertEqual(app2["exemplar_chunk_id"], pilot_ids[1])
+        self.assertEqual(app2["exemplar_selection_source"], "manual")
+
+        # Auto-scored fallback on 2 pilots when manual flag is false
+        p_auto_src = self.src_dir / "auto_scored.txt"
+        p_auto_src.write_text("\n\n".join([long_chunk_a, long_chunk_b, long_chunk_a, long_chunk_b]), encoding="utf-8")
+        self.engine.init_sample(
+            source_path=str(p_auto_src),
+            project_id="job_ex_auto",
+            guide_text="# 规范\n自然口语。",
+            target_chars=1800,
+            max_chars=2600,
+        )
+        cur_a = self.engine.pilot_step("job_ex_auto", mode="sequential", count=2)
+        while cur_a.get("next_action") == "translate_pilot":
+            cur_a = self.engine.pilot_step(
+                "job_ex_auto",
+                chunk_id=cur_a["chunk_id"],
+                translated_text=cur_a["source_text"].replace("お兄ちゃん", "哥哥").replace("先輩", "学长"),
+            )
+        app_auto = self.engine.approve_pilot("job_ex_auto")
+        self.assertEqual(app_auto["exemplar_selection_source"], "auto_scored")
+        self.assertIn(app_auto["exemplar_chunk_id"], ["0", "1"])
+
+        # First-turn translate_step injects compact line-aligned exemplar <= 1400 chars; 2nd call omits exemplar
+        st0 = self.engine.translate_step("job_ex_life", volume_index=0)
+        self.assertEqual(st0["next_action"], "translate")
+        self.assertIn("exemplar", st0)
+        ex_block = st0["exemplar"]
+        self.assertEqual(ex_block["chunk_id"], pilot_ids[1])
+        self.assertTrue(ex_block["truncated"])
+        self.assertLessEqual(len(ex_block["source_excerpt"]), 1400)
+        self.assertLessEqual(len(ex_block["translated_excerpt"]), 1400)
+        self.assertGreater(len(ex_block["source_excerpt"]), 100)
+
+        st1 = self.engine.translate_step(
+            "job_ex_life",
+            volume_index=0,
+            chunk_id=st0["chunk_id"],
+            translated_text=st0["source_text"].replace("お兄ちゃん", "哥哥").replace("先輩", "学长"),
+        )
+        if st1.get("next_action") == "translate":
+            self.assertNotIn("exemplar", st1)
+
+    def test_hybrid_agent_audit_scheme_a_and_local_ledger_upgrade(self):
+        src_file = self.src_dir / "audit_novel.txt"
+        part = "【妃愛】\n「お兄ちゃん、これから図書館へ行くよ。」\n" * 6
+        src_file.write_text("\n\n".join([part] * 6), encoding="utf-8")
+
+        pid = "job_audit_123456789"
+        self.engine.init_sample(
+            source_path=str(src_file),
+            project_id=pid,
+            guide_text="# 规范\n自然流畅。",
+            target_chars=220,
+            max_chars=360,
+            chunks_per_volume=3,
+        )
+
+        # Run Scheme-A translate_step across volume 0 and volume 1
+        s0 = self.engine.translate_step(pid, volume_index=0)
+        self.assertEqual(s0["next_action"], "translate")
+        s1 = self.engine.translate_step(
+            pid,
+            volume_index=0,
+            chunk_id=s0["chunk_id"],
+            translated_text=s0["source_text"].replace("お兄ちゃん", "哥哥"),
+        )
+        self.engine.translate_step(
+            pid,
+            volume_index=1,
+            chunk_id=None,
+        )
+
+        # Without ledger dir -> Scheme-A estimated fallback
+        missing_root = Path(self.tmp.name) / "nonexistent_agy"
+        self.engine._agy_root_override = missing_root
+        detail_est = self.engine.get_job_detail(pid)
+        audit_est = detail_est["agent_audit"]
+        self.assertEqual(audit_est["source"], "estimated")
+        self.assertEqual(len(audit_est["volumes"]), 2)
+        self.assertGreater(audit_est["totals"]["call_count"], 0)
+        self.assertGreater(audit_est["totals"]["peak_context_tokens"], 0)
+
+        # Construct mock Antigravity ledger & subagent descriptors
+        mock_agy = Path(self.tmp.name) / "mock_agy"
+        sub_dir = mock_agy / "brain" / "parent_conv_1" / ".system_generated" / "subagents"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        ledger_dir = mock_agy / "account_ledgers"
+        ledger_dir.mkdir(parents=True, exist_ok=True)
+
+        # Tagged subagent for Volume 0 + untagged time-window-matched subagent for Volume 1 + unrelated job Volume 0
+        (sub_dir / "sub_vol0_target.json").write_text(
+            json.dumps({
+                "conversationId": "sub_vol0_target",
+                "subagentDescriptor": {"role": f"Volume 0 Translator [{pid[:12]}]"},
+            }),
+            encoding="utf-8",
+        )
+        (sub_dir / "sub_vol1_untagged.json").write_text(
+            json.dumps({
+                "conversationId": "sub_vol1_untagged",
+                "subagentDescriptor": {"role": "Volume 1 Translator"},
+            }),
+            encoding="utf-8",
+        )
+        (sub_dir / "sub_vol0_other.json").write_text(
+            json.dumps({
+                "conversationId": "sub_vol0_other",
+                "subagentDescriptor": {"role": "Volume 0 Translator [other_job_99]"},
+            }),
+            encoding="utf-8",
+        )
+
+        cp = translator_engine.read_json(self.engine._paths(pid)["checkpoint"])
+        v1_start = cp["agent_audit"]["volumes"]["1"]["started_at"]
+        (ledger_dir / "acct_mock.json").write_text(
+            json.dumps({
+                "version": 1,
+                "accountScopeKey": "acct_secret_hash_must_not_leak",
+                "calls": {
+                    "sub_vol0_target#1": {
+                        "cascadeId": "sub_vol0_target",
+                        "responseId": "resp_secret_0",
+                        "modelLabel": "Gemini 4 Hydrogen (Medium)",
+                        "inputTokens": 12000,
+                        "cacheReadTokens": 0,
+                        "outputTokens": 400,
+                        "thinkingTokens": 50,
+                        "totalTokens": 12450,
+                        "costUSD": 0.025,
+                        "durationSec": 3.2,
+                        "isEstimated": False,
+                        "timestamp": (v1_start - 10) * 1000,
+                    },
+                    "sub_vol0_target#2": {
+                        "cascadeId": "sub_vol0_target",
+                        "responseId": "resp_secret_1",
+                        "modelLabel": "Gemini 4 Hydrogen (Medium)",
+                        "inputTokens": 2000,
+                        "cacheReadTokens": 15000,
+                        "outputTokens": 600,
+                        "thinkingTokens": 0,
+                        "totalTokens": 17600,
+                        "costUSD": 0.015,
+                        "durationSec": 4.0,
+                        "isEstimated": False,
+                        "timestamp": (v1_start - 4) * 1000,
+                    },
+                    "sub_vol1_untagged#1": {
+                        "cascadeId": "sub_vol1_untagged",
+                        "modelLabel": "Gemini 4 Hydrogen (Low)",
+                        "inputTokens": 8000,
+                        "cacheReadTokens": 8000,
+                        "outputTokens": 500,
+                        "thinkingTokens": 0,
+                        "totalTokens": 16500,
+                        "costUSD": 0.012,
+                        "durationSec": 2.5,
+                        "isEstimated": False,
+                        "timestamp": v1_start * 1000,
+                    },
+                    "sub_vol0_other#1": {
+                        "cascadeId": "sub_vol0_other",
+                        "modelLabel": "Other Model",
+                        "inputTokens": 999999,
+                        "cacheReadTokens": 0,
+                        "outputTokens": 1,
+                        "totalTokens": 1000000,
+                        "costUSD": 99.0,
+                        "durationSec": 1.0,
+                        "isEstimated": False,
+                        "timestamp": v1_start * 1000,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        self.engine._agy_root_override = mock_agy
+        detail_led = self.engine.get_job_detail(pid)
+        audit_led = detail_led["agent_audit"]
+        self.assertEqual(audit_led["source"], "ledger")
+        v0 = next(v for v in audit_led["volumes"] if v["volume_index"] == 0)
+        self.assertEqual(v0["source"], "ledger")
+        self.assertEqual(v0["call_count"], 2)
+        self.assertEqual(v0["peak_context_tokens"], 17000)
+        self.assertAlmostEqual(v0["cache_hit_rate"], round(15000 / 29000, 4))
+        self.assertAlmostEqual(v0["cost_usd"], 0.04)
+        self.assertEqual(audit_led["totals"]["call_count"], 3)
+        # Sensitive fields must never leak
+        serialized = json.dumps(audit_led, ensure_ascii=False)
+        self.assertNotIn("acct_secret_hash_must_not_leak", serialized)
+        self.assertNotIn("resp_secret_0", serialized)
+        self.assertNotIn("sub_vol0_target", serialized)
+
+        # Corrupted ledger JSON silently falls back to Scheme-A estimated
+        (ledger_dir / "acct_mock.json").write_text("{corrupted json", encoding="utf-8")
+        detail_corrupt = self.engine.get_job_detail(pid)
+        self.assertEqual(detail_corrupt["agent_audit"]["source"], "estimated")
+
+    def test_v150_seal_pilot_count_quota_dual_cols_and_agent_defaults(self):
+        # 1. Quota table splits 5H window and 7D weekly quota columns
+        q = self.engine.estimate_gemini4_quota(100_000, output_ratio=1.0)
+        md = q["markdown_table"]
+        self.assertIn("预估 5H 窗口", md)
+        self.assertIn("预估 7D 周额度", md)
+        self.assertIn("2.1% / 0.35%", md)
+        self.assertIn("7.2% / 1.2%", md)
+        self.assertIn("16.0% / 2.7%", md)
+
+        # 2. Agent vs External default chunking parameters in init_sample
+        src_file = self.src_dir / "defaults_check.txt"
+        src_file.write_text("「テスト」\n\n" * 40, encoding="utf-8")
+        self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_agent_def",
+            guide_text="# 规范\n自然。",
+            job_mode="agent",
+        )
+        ag_chunks_doc = translator_engine.read_json(self.engine._paths("job_agent_def")["chunks"])
+        self.assertEqual(ag_chunks_doc["target_chars"], 2400)
+        self.assertEqual(ag_chunks_doc["max_chars"], 3000)
+        self.assertEqual(ag_chunks_doc["chunks_per_volume"], 18)
+
+        self.engine.init_sample(
+            source_path=str(src_file),
+            project_id="job_ext_def",
+            guide_text="# 规范\n自然。",
+            job_mode="external",
+        )
+        ext_chunks_doc = translator_engine.read_json(self.engine._paths("job_ext_def")["chunks"])
+        self.assertEqual(ext_chunks_doc["target_chars"], 3000)
+        self.assertEqual(ext_chunks_doc["max_chars"], 4200)
+        self.assertEqual(ext_chunks_doc["chunks_per_volume"], 18)
+
+        # 3. pilot_pending is counted under counts['pilot_pending'] and excluded from counts['pending']
+        multi_file = self.src_dir / "pilot_cnt.txt"
+        multi_file.write_text("\n\n".join([("【A】\n「こんにちは。」\n" * 8) for _ in range(4)]), encoding="utf-8")
+        self.engine.init_sample(
+            source_path=str(multi_file),
+            project_id="job_pilot_cnt",
+            guide_text="# 规范\n自然。",
+            target_chars=200,
+            max_chars=300,
+        )
+        p0 = self.engine.pilot_step("job_pilot_cnt", count=1, mode="sequential")
+        self.engine.pilot_step("job_pilot_cnt", chunk_id=p0["chunk_id"], translated_text=p0["source_text"].replace("こんにちは", "你好"))
+        page = self.engine.get_chunk_page("job_pilot_cnt", page=1, page_size=100)
+        self.assertEqual(page["counts"]["pilot_pending"], 1)
+        self.assertEqual(page["counts"]["pending"], page["total_chunks"] - 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

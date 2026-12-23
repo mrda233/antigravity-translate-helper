@@ -4309,6 +4309,16 @@ details.card[open] summary { margin-bottom: 8px; }
       if (detail.manually_edited) {
         metaBadges.push('<span class="badge badge-done">已手动精修</span>');
       }
+      const hasAuditMeta = detail.reasoning_effort_req || typeof detail.reasoning_tokens === "number" || detail.upstream_provider;
+      if (hasAuditMeta) {
+        metaBadges.push('<span class="badge">思维请求: ' + escapeHtml(detail.reasoning_effort_req || "默认") + "</span>");
+      }
+      if (typeof detail.reasoning_tokens === "number") {
+        metaBadges.push('<span class="badge">思考词元: ' + escapeHtml(String(detail.reasoning_tokens)) + "</span>");
+      }
+      if (detail.upstream_provider) {
+        metaBadges.push('<span class="badge">上游: ' + escapeHtml(detail.upstream_provider) + "</span>");
+      }
       if ($("chunkModalMeta")) $("chunkModalMeta").innerHTML = metaBadges.join("");
       if ($("chunkModalReason")) {
         if (detail.reason) {

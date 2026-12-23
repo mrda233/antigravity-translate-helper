@@ -1325,6 +1325,7 @@ class TranslatorEngine:
         self.projects_dir.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._tls = threading.local()
         self._bg_tasks: Dict[str, Dict[str, Any]] = {}
         self._bg_threads: Dict[str, threading.Thread] = {}
         self._bg_cancel_events: Dict[str, threading.Event] = {}
@@ -4914,6 +4915,13 @@ class TranslatorEngine:
                 "manually_edited": bool(entry.get("manually_edited", False)),
                 "translated_by": str(entry.get("translated_by") or ""),
                 "provider": str(entry.get("provider") or ""),
+                "reasoning_effort_req": str(entry.get("reasoning_effort_req") or ""),
+                "reasoning_tokens": (
+                    int(entry["reasoning_tokens"])
+                    if isinstance(entry.get("reasoning_tokens"), (int, float))
+                    else None
+                ),
+                "upstream_provider": str(entry.get("upstream_provider") or ""),
                 "active_task": active_task,
             }
 
@@ -5630,6 +5638,7 @@ class TranslatorEngine:
         }
         if max_tokens_override is not None and int(max_tokens_override) > 0:
             req_body["max_tokens"] = int(max_tokens_override)
+        sent_reasoning_effort = ""
         if thinking_override is not None:
             req_body["thinking"] = dict(thinking_override)
         else:
@@ -5638,7 +5647,14 @@ class TranslatorEngine:
             else:
                 re_val = str(profile.get("reasoning_effort") or "").strip().lower()
             if re_val in ("none", "low", "medium", "high"):
-                req_body["reasoning_effort"] = re_val
+                sent_reasoning_effort = re_val
+                if "openrouter.ai" in url.lower():
+                    if re_val == "none":
+                        req_body["reasoning"] = {"effort": "none"}
+                    else:
+                        req_body["reasoning"] = {"exclude": False, "effort": re_val}
+                else:
+                    req_body["reasoning_effort"] = re_val
         payload = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -5655,7 +5671,37 @@ class TranslatorEngine:
             text = str(msg.get("content") or choices[0].get("text") or "").strip()
             if not text:
                 raise RuntimeError("External API returned empty translation text.")
+            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            comp_details = (
+                usage.get("completion_tokens_details")
+                if isinstance(usage.get("completion_tokens_details"), dict)
+                else {}
+            )
+            raw_rt = comp_details.get("reasoning_tokens")
+            if raw_rt is None:
+                raw_rt = usage.get("reasoning_tokens")
+            reasoning_tokens = (
+                int(raw_rt)
+                if isinstance(raw_rt, (int, float)) and not isinstance(raw_rt, bool) and raw_rt >= 0
+                else None
+            )
+            upstream_provider = str(data.get("provider") or "").strip()[:80]
+            if thinking_override is not None:
+                bt = thinking_override.get("budget_tokens")
+                req_effort = f"thinking:{bt}" if bt is not None else "thinking"
+            else:
+                req_effort = sent_reasoning_effort
+            self._tls.last_external_meta = {
+                "reasoning_effort_req": req_effort,
+                "reasoning_tokens": reasoning_tokens,
+                "upstream_provider": upstream_provider,
+            }
             return text
+
+    def _pop_last_external_meta(self) -> Dict[str, Any]:
+        meta = getattr(self._tls, "last_external_meta", None)
+        self._tls.last_external_meta = {}
+        return dict(meta) if isinstance(meta, dict) else {}
 
     def _call_external_completion_with_retry(
         self,
@@ -5674,6 +5720,7 @@ class TranslatorEngine:
         for attempt in range(retries + 1):
             if cancel_event.is_set():
                 raise self._TaskCancelledError("External translation task cancelled.")
+            self._tls.last_external_meta = {}
             try:
                 return self._call_external_completion(
                     profile=profile,
@@ -5867,6 +5914,7 @@ class TranslatorEngine:
         translated_by: str = "external",
         set_as_exemplar: bool = False,
         write_exemplar_preview: bool = False,
+        request_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Evaluate cleaned translation, atomically persist checkpoint, and update task_state under lock."""
         ev = evaluate_translation(src_text, cleaned_text)
@@ -5883,6 +5931,18 @@ class TranslatorEngine:
             entry["reason"] = ev["reason"]
             entry["attempts"] = int(entry.get("attempts", 0)) + 1
             entry["updated_at"] = int(time.time())
+            if isinstance(request_meta, dict) and request_meta:
+                entry["reasoning_effort_req"] = str(request_meta.get("reasoning_effort_req") or "")
+                rt = request_meta.get("reasoning_tokens")
+                if isinstance(rt, (int, float)) and not isinstance(rt, bool) and rt >= 0:
+                    entry["reasoning_tokens"] = int(rt)
+                else:
+                    entry.pop("reasoning_tokens", None)
+                up = str(request_meta.get("upstream_provider") or "").strip()[:80]
+                if up:
+                    entry["upstream_provider"] = up
+                else:
+                    entry.pop("upstream_provider", None)
 
             if set_as_exemplar and ev["status"] == "done":
                 checkpoint["exemplar_chunk_id"] = chunk_id
@@ -6224,6 +6284,7 @@ class TranslatorEngine:
                                 cancel_event=cancel_event,
                                 timeout_override=timeout_override,
                             )
+                            pilot_meta = self._pop_last_external_meta()
                             cleaned_pilot = _clean_external_output(raw_pilot)
                             ev_pilot = evaluate_translation(cand_src, cleaned_pilot)
                             if ev_pilot["status"] == "done":
@@ -6236,6 +6297,7 @@ class TranslatorEngine:
                                     active_profile=pilot_prof,
                                     translated_by=pilot_by,
                                     set_as_exemplar=True,
+                                    request_meta=pilot_meta,
                                 )
                                 exemplar_cid = cand_cid
                                 if eff_scope == "pilot_only":
@@ -6305,6 +6367,7 @@ class TranslatorEngine:
                             cancel_event=cancel_event,
                             timeout_override=timeout_override,
                         )
+                        p_meta = self._pop_last_external_meta()
                         cleaned_p = _clean_external_output(raw_p)
                         self._record_external_chunk_result(
                             project_id=project_id,
@@ -6316,6 +6379,7 @@ class TranslatorEngine:
                             translated_by=pilot_by,
                             set_as_exemplar=True,
                             write_exemplar_preview=True,
+                            request_meta=p_meta,
                         )
                     except self._TaskCancelledError:
                         raise
@@ -6379,6 +6443,7 @@ class TranslatorEngine:
                             cancel_event=cancel_event,
                             timeout_override=timeout_override,
                         )
+                        req_meta = self._pop_last_external_meta()
                         cleaned_out = _clean_external_output(raw_out)
                         self._record_external_chunk_result(
                             project_id=project_id,
@@ -6388,6 +6453,7 @@ class TranslatorEngine:
                             cleaned_text=cleaned_out,
                             active_profile=active_prof,
                             translated_by="external",
+                            request_meta=req_meta,
                         )
                     except self._TaskCancelledError:
                         return
@@ -6975,6 +7041,7 @@ class TranslatorEngine:
                                 cancel_event=cancel_event,
                                 timeout_override=timeout_override,
                             )
+                            req_meta = self._pop_last_external_meta()
                             cleaned_out = _clean_external_output(raw_out)
                             ev = self._record_external_chunk_result(
                                 project_id=project_id,
@@ -6984,6 +7051,7 @@ class TranslatorEngine:
                                 cleaned_text=cleaned_out,
                                 active_profile=active_prof,
                                 translated_by="external",
+                                request_meta=req_meta,
                             )
                             # Anti-poisoning: append ONLY clean done turns to this lane's local epoch_history
                             if ev["status"] == "done":

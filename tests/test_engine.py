@@ -5070,6 +5070,102 @@ class TestV150PilotExemplarAndAgentAudit(unittest.TestCase):
         self.assertTrue(after_map["new_main"]["is_default"])
         self.assertEqual(self.engine._find_api_profile(None)["id"], "new_main")
 
+    def test_external_chunk_reasoning_audit_fields_and_detail_exposure(self):
+        class _AuditMockHandler(http.server.BaseHTTPRequestHandler):
+            last_req_body = {}
+            resp_payload = {}
+
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                _AuditMockHandler.last_req_body = json.loads(raw)
+                body = json.dumps(_AuditMockHandler.resp_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = _ThreadingHTTPServer(("127.0.0.1", 0), _AuditMockHandler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            src_file = self.src_dir / "audit_src.txt"
+            src_file.write_text("【妃愛】\n「お兄ちゃん、テストだよ！」\n", encoding="utf-8")
+            pid = "ext_audit_test"
+            init_res = self.engine.init_sample(
+                source_path=str(src_file),
+                project_id=pid,
+                guide_text="# Style\n保持妹妹撒娇口吻。\n",
+                job_mode="external",
+            )
+            pid = init_res["project_id"]
+
+            # Case 1: explicit reasoning_effort=low + provider + reasoning_tokens
+            _AuditMockHandler.resp_payload = {
+                "provider": "Google AI Studio",
+                "choices": [{"message": {"content": "【妃爱】\n「哥哥，这是测试哦！」"}}],
+                "usage": {"completion_tokens_details": {"reasoning_tokens": 128}},
+            }
+            prof_low = {
+                "id": "audit_low",
+                "base_url": f"http://127.0.0.1:{port}/v1",
+                "model": "mock-model",
+                "api_key": "sk-test",
+                "timeout_sec": 10,
+                "temperature": 0.3,
+                "reasoning_effort": "low",
+            }
+            ev_cancel = threading.Event()
+            out = self.engine._call_external_completion_with_retry(
+                profile=prof_low,
+                messages=[{"role": "user", "content": "hi"}],
+                cancel_event=ev_cancel,
+            )
+            meta = self.engine._pop_last_external_meta()
+            self.assertEqual(meta["reasoning_effort_req"], "low")
+            self.assertEqual(meta["reasoning_tokens"], 128)
+            self.assertEqual(meta["upstream_provider"], "Google AI Studio")
+            self.assertEqual(_AuditMockHandler.last_req_body.get("reasoning_effort"), "low")
+
+            self.engine._record_external_chunk_result(
+                project_id=pid,
+                task_state={"completed": [], "failed": {}, "abnormal_chunk_ids": []},
+                chunk_id="0",
+                src_text="【妃愛】\n「お兄ちゃん、テストだよ！」\n",
+                cleaned_text=out,
+                active_profile=prof_low,
+                translated_by="lead_exemplar",
+                request_meta=meta,
+            )
+            detail = self.engine.get_chunk_detail(pid, "0")
+            self.assertEqual(detail["reasoning_effort_req"], "low")
+            self.assertEqual(detail["reasoning_tokens"], 128)
+            self.assertEqual(detail["upstream_provider"], "Google AI Studio")
+
+            # Case 2: omitted reasoning_effort -> empty string in request_meta
+            _AuditMockHandler.resp_payload = {
+                "choices": [{"message": {"content": "【妃爱】\n「哥哥，这是默认测试哦！」"}}],
+            }
+            prof_def = {**prof_low, "reasoning_effort": ""}
+            self.engine._call_external_completion_with_retry(
+                profile=prof_def,
+                messages=[{"role": "user", "content": "hi"}],
+                cancel_event=ev_cancel,
+            )
+            meta2 = self.engine._pop_last_external_meta()
+            self.assertNotIn("reasoning_effort", _AuditMockHandler.last_req_body)
+            self.assertEqual(meta2["reasoning_effort_req"], "")
+            self.assertIsNone(meta2["reasoning_tokens"])
+            self.assertEqual(meta2["upstream_provider"], "")
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

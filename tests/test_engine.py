@@ -5015,6 +5015,61 @@ class TestV150PilotExemplarAndAgentAudit(unittest.TestCase):
         self.assertEqual(detail["exemplar_display_index"], 1)
         self.assertEqual(detail["chunks"][0]["index"], 1)
 
+    def test_api_enabled_and_main_lead_roles_defaults_and_legacy_compat(self):
+        # 1. Legacy config missing enabled/roles -> defaults to enabled=True, roles=["main", "lead"]
+        cfg = self.engine.load_config()
+        cfg["external_apis"] = [
+            {
+                "id": "legacy_node",
+                "name": "Legacy Node",
+                "protocol": "openai_compatible",
+                "base_url": "https://example.com/v1",
+                "model": "legacy-model",
+                "api_key": "sk-legacy",
+                "is_default": True,
+            }
+        ]
+        translator_engine.atomic_write_json(self.engine.config_path, cfg)
+        loaded = self.engine.get_api_configs()
+        self.assertEqual(len(loaded), 1)
+        self.assertTrue(loaded[0]["enabled"])
+        self.assertEqual(loaded[0]["roles"], ["main", "lead"])
+
+        # 2. Brand-new API without roles -> defaults to enabled=True, roles=["main"]
+        saved_new = self.engine.save_api_config(
+            {
+                "id": "new_main",
+                "name": "New Main",
+                "base_url": "https://example.com/v1",
+                "model": "main-model",
+                "api_key": "sk-main",
+            }
+        )
+        self.assertTrue(saved_new["enabled"])
+        self.assertEqual(saved_new["roles"], ["main"])
+
+        # 3. Lead-only node cannot hold is_default; disabling legacy_node promotes new_main to default
+        saved_lead = self.engine.save_api_config(
+            {
+                "id": "lead_only",
+                "name": "Lead Only",
+                "base_url": "https://example.com/v1",
+                "model": "lead-model",
+                "api_key": "sk-lead",
+                "roles": ["lead"],
+                "is_default": True,
+            }
+        )
+        self.assertEqual(saved_lead["roles"], ["lead"])
+        self.assertFalse(saved_lead["is_default"])
+
+        self.engine.save_api_config({**loaded[0], "enabled": False})
+        after_map = {a["id"]: a for a in self.engine.get_api_configs()}
+        self.assertFalse(after_map["legacy_node"]["enabled"])
+        self.assertFalse(after_map["legacy_node"]["is_default"])
+        self.assertTrue(after_map["new_main"]["is_default"])
+        self.assertEqual(self.engine._find_api_profile(None)["id"], "new_main")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

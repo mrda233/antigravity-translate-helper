@@ -1384,6 +1384,22 @@ class TranslatorEngine:
                 atomic_write_json(self.config_path, cfg)
             return cfg
 
+    @staticmethod
+    def _normalize_api_roles(
+        raw_roles: Any,
+        default_when_missing: Tuple[str, ...] = ("main", "lead"),
+    ) -> List[str]:
+        if raw_roles is None:
+            return list(default_when_missing)
+        if isinstance(raw_roles, str):
+            raw_iter: Iterable[Any] = [raw_roles]
+        elif isinstance(raw_roles, (list, tuple, set)):
+            raw_iter = raw_roles
+        else:
+            return list(default_when_missing)
+        seen = {str(r or "").strip().lower() for r in raw_iter}
+        return [r for r in ("main", "lead") if r in seen]
+
     def get_api_configs(self) -> List[Dict[str, Any]]:
         cfg = self.load_config()
         out: List[Dict[str, Any]] = []
@@ -1393,7 +1409,9 @@ class TranslatorEngine:
             re_val = str(item.get("reasoning_effort") or "").strip().lower()
             if re_val not in ("", "none", "low", "medium", "high"):
                 re_val = ""
-            out.append({**item, "reasoning_effort": re_val})
+            enabled = bool(item.get("enabled", True))
+            roles = self._normalize_api_roles(item.get("roles"), default_when_missing=("main", "lead"))
+            out.append({**item, "reasoning_effort": re_val, "enabled": enabled, "roles": roles})
         return out
 
     def save_api_config(self, profile: Dict[str, Any]) -> Dict[str, Any]:
@@ -1401,9 +1419,25 @@ class TranslatorEngine:
             cfg = self.load_config()
             apis: List[Dict[str, Any]] = list(cfg.get("external_apis", []))
             pid = str(profile.get("id") or "").strip() or f"api_{uuid.uuid4().hex[:8]}"
+            existing_item = next((item for item in apis if isinstance(item, dict) and item.get("id") == pid), None)
             re_val = str(profile.get("reasoning_effort") or "").strip().lower()
             if re_val not in ("", "none", "low", "medium", "high"):
                 re_val = ""
+            if "enabled" in profile:
+                enabled = bool(profile.get("enabled"))
+            elif isinstance(existing_item, dict):
+                enabled = bool(existing_item.get("enabled", True))
+            else:
+                enabled = True
+            if "roles" in profile:
+                roles = self._normalize_api_roles(profile.get("roles"), default_when_missing=())
+            elif isinstance(existing_item, dict):
+                roles = self._normalize_api_roles(existing_item.get("roles"), default_when_missing=("main", "lead"))
+            else:
+                roles = ["main"]
+            is_default = bool(profile.get("is_default", False))
+            if not enabled or "main" not in roles:
+                is_default = False
             normalized = {
                 "id": pid,
                 "name": str(profile.get("name") or pid).strip(),
@@ -1414,7 +1448,9 @@ class TranslatorEngine:
                 "timeout_sec": int(profile.get("timeout_sec", int(DEFAULT_EXTERNAL_TIMEOUT_SEC))),
                 "temperature": float(profile.get("temperature", 0.3)),
                 "reasoning_effort": re_val,
-                "is_default": bool(profile.get("is_default", False)),
+                "enabled": enabled,
+                "roles": roles,
+                "is_default": is_default,
             }
 
             if normalized["is_default"]:
@@ -1430,8 +1466,18 @@ class TranslatorEngine:
             if not replaced:
                 apis.append(normalized)
 
-            if apis and not any(item.get("is_default") for item in apis):
-                apis[0]["is_default"] = True
+            # Ensure at least one enabled main profile is default when available
+            def _is_enabled_main(it: Dict[str, Any]) -> bool:
+                it_en = bool(it.get("enabled", True))
+                it_roles = self._normalize_api_roles(it.get("roles"), default_when_missing=("main", "lead"))
+                return it_en and ("main" in it_roles)
+
+            if apis and not any(item.get("is_default") and _is_enabled_main(item) for item in apis):
+                for item in apis:
+                    item["is_default"] = False
+                first_main = next((item for item in apis if _is_enabled_main(item)), None)
+                if first_main is not None:
+                    first_main["is_default"] = True
 
             cfg["external_apis"] = apis
             atomic_write_json(self.config_path, cfg)
@@ -1444,7 +1490,17 @@ class TranslatorEngine:
             new_apis = [a for a in apis if a.get("id") != profile_id]
             deleted = len(new_apis) != len(apis)
             if new_apis and not any(a.get("is_default") for a in new_apis):
-                new_apis[0]["is_default"] = True
+                first_main = next(
+                    (
+                        a
+                        for a in new_apis
+                        if bool(a.get("enabled", True))
+                        and "main" in self._normalize_api_roles(a.get("roles"), default_when_missing=("main", "lead"))
+                    ),
+                    None,
+                )
+                if first_main is not None:
+                    first_main["is_default"] = True
             cfg["external_apis"] = new_apis
             atomic_write_json(self.config_path, cfg)
             return {"deleted": deleted, "profile_id": profile_id, "remaining": len(new_apis)}
@@ -1459,7 +1515,13 @@ class TranslatorEngine:
                     return item
             raise ValueError(f"External API profile not found: {profile_id}")
         for item in apis:
-            if item.get("is_default"):
+            if item.get("is_default") and item.get("enabled", True) and "main" in (item.get("roles") or []):
+                return item
+        for item in apis:
+            if item.get("enabled", True) and "main" in (item.get("roles") or []):
+                return item
+        for item in apis:
+            if item.get("enabled", True):
                 return item
         return apis[0]
 

@@ -1343,6 +1343,73 @@ details.card[open] summary { margin-bottom: 8px; }
 .rules-pane-work .rules-pane-title-wrap {
   border-left-color: #10B981;
 }
+
+/* API Enabled Switch & Role Badges */
+.item-card-disabled {
+  opacity: 0.62;
+  background: #F8FAFC;
+}
+.api-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.api-switch {
+  position: relative;
+  display: inline-block;
+  width: 32px;
+  height: 18px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.api-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+  position: absolute;
+}
+.api-switch-slider {
+  position: absolute;
+  inset: 0;
+  background: #CBD5E1;
+  border-radius: 999px;
+  transition: background 0.16s ease;
+}
+.api-switch-slider::before {
+  content: "";
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  left: 2px;
+  top: 2px;
+  background: #FFFFFF;
+  border-radius: 50%;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
+  transition: transform 0.16s ease;
+}
+.api-switch input:checked + .api-switch-slider {
+  background: #2563EB;
+}
+.api-switch input:checked + .api-switch-slider::before {
+  transform: translateX(14px);
+}
+.badge-role-main {
+  background: #EFF6FF;
+  color: #1D4ED8;
+  border: 1px solid #BFDBFE;
+}
+.badge-role-lead {
+  background: #F5F3FF;
+  color: #6D28D9;
+  border: 1px solid #DDD6FE;
+}
+.badge-disabled {
+  background: #F1F5F9;
+  color: #64748B;
+  border: 1px solid #E2E8F0;
+}
 .rules-pane-title {
   font-size: 13px;
   font-weight: 600;
@@ -2307,9 +2374,25 @@ details.card[open] summary { margin-bottom: 8px; }
           <option value="high">高 (high)</option>
         </select>
       </div>
-      <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
-        <input type="checkbox" id="apiDefault" style="width:auto;" /> 设为默认补翻节点
-      </label>
+      <div class="field">
+        <label>用途标签（用于 API 直翻下拉筛选，可多选）</label>
+        <div class="row" style="gap:14px;padding-top:2px;">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;font-weight:normal;">
+            <input type="checkbox" id="apiRoleLead" style="width:auto;" /> 领航打样 / 兜底
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;font-weight:normal;">
+            <input type="checkbox" id="apiRoleMain" style="width:auto;" checked /> 主力翻译
+          </label>
+        </div>
+      </div>
+      <div class="row" style="gap:14px;">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+          <input type="checkbox" id="apiEnabled" style="width:auto;" checked /> 启用此节点
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+          <input type="checkbox" id="apiDefault" style="width:auto;" /> 设为默认主力节点
+        </label>
+      </div>
       <div id="apiTestResult" class="muted"></div>
     </div>
     <div class="modal-footer">
@@ -2978,7 +3061,8 @@ details.card[open] summary { margin-bottom: 8px; }
 
   async function loadApis() {
     const data = await callTool("app_apis", { action: "list" });
-    state.apis = Array.isArray(data.external_apis) ? data.external_apis : [];
+    const rawApis = Array.isArray(data.external_apis) ? data.external_apis : [];
+    state.apis = sortApisByRole(rawApis);
     renderApisList();
     renderExtApiSelect();
   }
@@ -4499,6 +4583,50 @@ details.card[open] summary { margin-bottom: 8px; }
     }).join("");
   }
 
+  function isApiEnabled(a) {
+    return !(a && a.enabled === false);
+  }
+
+  function getApiRoles(a) {
+    if (!a || !Array.isArray(a.roles)) return ["main", "lead"];
+    return a.roles;
+  }
+
+  function apiRoleSortRank(a) {
+    const roles = getApiRoles(a);
+    const hasLead = roles.indexOf("lead") >= 0;
+    const hasMain = roles.indexOf("main") >= 0;
+    if (hasLead && !hasMain) return 0; // 单领航
+    if (hasLead && hasMain) return 1;  // 领航 + 主力
+    if (!hasLead && hasMain) return 2; // 单主力
+    return 3;                          // 无标签
+  }
+
+  function sortApisByRole(list) {
+    return list.map(function (item, idx) {
+      return { item: item, idx: idx, rank: apiRoleSortRank(item) };
+    }).sort(function (a, b) {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return a.idx - b.idx;
+    }).map(function (entry) { return entry.item; });
+  }
+
+  function getEnabledApis() {
+    return state.apis.filter(isApiEnabled);
+  }
+
+  function getEnabledMainApis() {
+    return state.apis.filter(function (a) {
+      return isApiEnabled(a) && getApiRoles(a).indexOf("main") >= 0;
+    });
+  }
+
+  function getEnabledLeadApis() {
+    return state.apis.filter(function (a) {
+      return isApiEnabled(a) && getApiRoles(a).indexOf("lead") >= 0;
+    });
+  }
+
   function renderExtApiSelect() {
     const sel = $("extApiSelect");
     const mainSel = $("extMainApiSelect");
@@ -4507,43 +4635,71 @@ details.card[open] summary { margin-bottom: 8px; }
     const btnFull = $("btnExtStartFull");
     const btnPilot = $("btnExtStartPilot");
 
-    const hasApis = state.apis.length > 0;
-    if (noApiWarn) noApiWarn.style.display = hasApis ? "none" : "flex";
-    if (btnFull) btnFull.disabled = !hasApis;
-    if (btnPilot) btnPilot.disabled = !hasApis;
+    const enabledApis = getEnabledApis();
+    const mainApis = getEnabledMainApis();
+    const leadApis = getEnabledLeadApis();
+    const hasMainApis = mainApis.length > 0;
 
-    // Default API id
-    const defaultApi = state.apis.find(function (a) { return a.is_default; }) || state.apis[0];
-    const defaultId = defaultApi ? defaultApi.id : "";
-    if (!state.apis.some(function (a) { return a.id === state.extMainApiId; })) {
-      state.extMainApiId = defaultId;
+    if (noApiWarn) noApiWarn.style.display = hasMainApis ? "none" : "flex";
+    if (btnFull) btnFull.disabled = !hasMainApis;
+    if (btnPilot) btnPilot.disabled = !hasMainApis;
+
+    // Default main API id
+    const defaultMain = mainApis.find(function (a) { return a.is_default; }) || mainApis[0];
+    const defaultMainId = defaultMain ? defaultMain.id : "";
+    if (!mainApis.some(function (a) { return a.id === state.extMainApiId; })) {
+      state.extMainApiId = defaultMainId;
     }
-    if (state.extLeadApiId && !state.apis.some(function (a) { return a.id === state.extLeadApiId; })) {
+    if (state.extLeadApiId && !leadApis.some(function (a) { return a.id === state.extLeadApiId; })) {
       state.extLeadApiId = "";
     }
 
-    [sel, mainSel].forEach(function (targetSel) {
-      if (!targetSel) return;
-      targetSel.innerHTML = "";
-      if (!hasApis) {
+    if (mainSel) {
+      mainSel.innerHTML = "";
+      if (!hasMainApis) {
         const opt = document.createElement("option");
         opt.value = "";
-        opt.textContent = "(未配置 API)";
-        targetSel.appendChild(opt);
-        return;
+        opt.textContent = state.apis.length
+          ? "(暂无已启用的「主力」节点，请在 API 设置中启用或勾选)"
+          : "(未配置 API)";
+        mainSel.appendChild(opt);
+      } else {
+        mainApis.forEach(function (a) {
+          const opt = document.createElement("option");
+          opt.value = a.id;
+          opt.textContent = a.name + (a.is_default ? " [默认]" : "");
+          if (a.id === state.extMainApiId) opt.selected = true;
+          mainSel.appendChild(opt);
+        });
       }
-      state.apis.forEach(function (a) {
+    }
+
+    // Abnormal fallback single-chunk selector: any enabled API (main or lead)
+    if (sel) {
+      const prevFallback = sel.value;
+      sel.innerHTML = "";
+      if (!enabledApis.length) {
         const opt = document.createElement("option");
-        opt.value = a.id;
-        opt.textContent = a.name + (a.is_default ? " [默认]" : "");
-        if (a.id === state.extMainApiId) opt.selected = true;
-        targetSel.appendChild(opt);
-      });
-    });
+        opt.value = "";
+        opt.textContent = state.apis.length ? "(暂无已启用 API)" : "(未配置 API)";
+        sel.appendChild(opt);
+      } else {
+        const targetFallback = enabledApis.some(function (a) { return a.id === prevFallback; })
+          ? prevFallback
+          : (enabledApis.some(function (a) { return a.id === state.extMainApiId; }) ? state.extMainApiId : enabledApis[0].id);
+        enabledApis.forEach(function (a) {
+          const opt = document.createElement("option");
+          opt.value = a.id;
+          opt.textContent = a.name + (a.is_default ? " [默认]" : "");
+          if (a.id === targetFallback) opt.selected = true;
+          sel.appendChild(opt);
+        });
+      }
+    }
 
     if (leadSel) {
       leadSel.innerHTML = '<option value="">不使用（自动由主力节点打样）</option>';
-      state.apis.forEach(function (a) {
+      leadApis.forEach(function (a) {
         const opt = document.createElement("option");
         opt.value = a.id;
         opt.textContent = a.name + " (" + (a.model || a.id) + ")";
@@ -4570,15 +4726,27 @@ details.card[open] summary { margin-bottom: 8px; }
       return;
     }
     el.innerHTML = state.apis.map(function (a) {
-      const defBadge = a.is_default ? '<span class="badge badge-done">默认</span>' : "";
+      const enabled = isApiEnabled(a);
+      const roles = getApiRoles(a);
+      const mainBadge = roles.indexOf("main") >= 0 ? '<span class="badge badge-role-main">主力</span>' : "";
+      const leadBadge = roles.indexOf("lead") >= 0 ? '<span class="badge badge-role-lead">领航</span>' : "";
+      const defBadge = (enabled && a.is_default) ? '<span class="badge badge-done">默认</span>' : "";
+      const disBadge = !enabled ? '<span class="badge badge-disabled">已停用</span>' : "";
       const reBadge = a.reasoning_effort
         ? '<span class="badge">思维: ' + escapeHtml(a.reasoning_effort) + "</span>"
         : "";
       return (
-        '<div class="item-card">' +
+        '<div class="item-card' + (enabled ? "" : " item-card-disabled") + '">' +
           '<div class="item-card-top">' +
-            '<div class="item-title">' + escapeHtml(a.name || a.id) + "</div>" +
-            '<div class="row" style="gap:4px;">' + reBadge + defBadge + "</div>" +
+            '<div class="api-title-wrap">' +
+              '<label class="api-switch" title="' + (enabled ? "点击停用此节点" : "点击启用此节点") + '">' +
+                '<input type="checkbox" class="api-enable-toggle" data-id="' + escapeHtml(a.id) + '"' + (enabled ? " checked" : "") + ' />' +
+                '<span class="api-switch-slider"></span>' +
+              "</label>" +
+              '<div class="item-title">' + escapeHtml(a.name || a.id) + "</div>" +
+              leadBadge + mainBadge + reBadge +
+            "</div>" +
+            '<div class="row" style="gap:4px;flex-shrink:0;justify-content:flex-end;">' + defBadge + disBadge + "</div>" +
           "</div>" +
           '<div class="item-summary mono">' + escapeHtml(a.model || "-") + " · " + escapeHtml(a.base_url || "-") + "</div>" +
           '<div class="row-between">' +
@@ -5477,9 +5645,9 @@ details.card[open] summary { margin-bottom: 8px; }
     } catch (err) {
       showToast("启动外部 API 直翻失败: " + err.message, "danger");
     } finally {
-      const hasApis = state.apis.length > 0;
-      if (btnFull) btnFull.disabled = !hasApis;
-      if (btnPilot) btnPilot.disabled = !hasApis;
+      const hasMainApis = getEnabledMainApis().length > 0;
+      if (btnFull) btnFull.disabled = !hasMainApis;
+      if (btnPilot) btnPilot.disabled = !hasMainApis;
     }
   }
 
@@ -6269,6 +6437,10 @@ details.card[open] summary { margin-bottom: 8px; }
     if ($("apiReasoningEffort")) {
       $("apiReasoningEffort").value = (a && a.reasoning_effort) ? String(a.reasoning_effort) : "";
     }
+    const roles = a ? getApiRoles(a) : ["main"];
+    if ($("apiRoleMain")) $("apiRoleMain").checked = roles.indexOf("main") >= 0;
+    if ($("apiRoleLead")) $("apiRoleLead").checked = roles.indexOf("lead") >= 0;
+    if ($("apiEnabled")) $("apiEnabled").checked = a ? isApiEnabled(a) : true;
     $("apiDefault").checked = !!(a && !copyMode && a.is_default);
     $("apiTestResult").textContent = copyMode ? "已复制配置并清空 API Key，请填入新 Key 后保存。" : "";
     openOverlay("apiOverlay");
@@ -6278,6 +6450,9 @@ details.card[open] summary { margin-bottom: 8px; }
   }
 
   function readApiModal() {
+    const roles = [];
+    if ($("apiRoleMain") && $("apiRoleMain").checked) roles.push("main");
+    if ($("apiRoleLead") && $("apiRoleLead").checked) roles.push("lead");
     return {
       id: $("apiId").value.trim(),
       name: $("apiName").value.trim(),
@@ -6288,6 +6463,8 @@ details.card[open] summary { margin-bottom: 8px; }
       timeout_sec: Number($("apiTimeout").value) || 90,
       temperature: Number($("apiTemp").value) || 0.3,
       reasoning_effort: $("apiReasoningEffort") ? $("apiReasoningEffort").value : "",
+      enabled: $("apiEnabled") ? $("apiEnabled").checked : true,
+      roles: roles,
       is_default: $("apiDefault").checked
     };
   }
@@ -6299,6 +6476,28 @@ details.card[open] summary { margin-bottom: 8px; }
     const isPwd = inp.type === "password";
     inp.type = isPwd ? "text" : "password";
     $("btnToggleKey").textContent = isPwd ? "隐藏" : "显示";
+  });
+
+  $("apisList").addEventListener("change", async function (e) {
+    const target = e.target;
+    if (!target || !target.classList || !target.classList.contains("api-enable-toggle")) return;
+    const id = target.dataset && target.dataset.id;
+    if (!id) return;
+    const found = state.apis.find(function (a) { return a.id === id; });
+    if (!found) return;
+    const nextEnabled = !!target.checked;
+    target.disabled = true;
+    try {
+      const updated = Object.assign({}, found, { enabled: nextEnabled });
+      await callTool("app_apis", { action: "save", profile: updated });
+      showToast((nextEnabled ? "已启用节点: " : "已停用节点: ") + (found.name || found.id), "success");
+      await loadApis();
+    } catch (err) {
+      target.checked = !nextEnabled;
+      showToast("切换启用状态失败: " + err.message, "danger");
+    } finally {
+      target.disabled = false;
+    }
   });
 
   $("apisList").addEventListener("click", async function (e) {
@@ -6359,7 +6558,7 @@ details.card[open] summary { margin-bottom: 8px; }
       await callTool("app_apis", { action: "save", profile: profile });
       closeOverlay("apiOverlay");
       showToast("外部 API 配置已保存", "success");
-      await loadApis();
+      await refreshAll();
     } catch (err) {
       showToast("保存失败: " + err.message, "danger");
     }

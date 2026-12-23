@@ -2419,8 +2419,12 @@ class TranslatorEngine:
         source_sha256 = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
 
         if not project_id:
-            stem = re.sub(r"[^a-zA-Z0-9_\-]", "_", src_file.stem)[:40] or "job"
-            project_id = f"{stem}_{source_sha256[:8]}"
+            stem = re.sub(r"[^a-zA-Z0-9_\-]", "_", src_file.stem).strip("._")[:36] or "job"
+            if eff_job_mode == "external":
+                project_id = f"ext_{stem}_{source_sha256[:8]}"
+            else:
+                project_id = f"{stem}_{source_sha256[:8]}"
+        project_id = self._job_dir(project_id).name
 
         with self._lock:
             p = self._paths(project_id)
@@ -2524,35 +2528,56 @@ class TranslatorEngine:
 
             p["dir"].mkdir(parents=True, exist_ok=True)
 
-            # 1. Chunking
-            chunks = chunk_text(
-                raw_text,
-                target_chars=eff_target_chars,
-                max_chars=eff_max_chars,
-                chunks_per_volume=eff_chunks_per_volume,
-            )
-            speaker_counts = extract_speakers_with_counts(raw_text)
-            total_volumes = (max((c["volume_index"] for c in chunks), default=-1) + 1) if chunks else 0
-
-            chunks_doc = {
-                "project_id": project_id,
-                "source_path": str(src_file),
-                "source_sha256": source_sha256,
-                "total_chars": len(raw_text),
-                "total_chunks": len(chunks),
-                "total_volumes": total_volumes,
-                "target_chars": eff_target_chars,
-                "max_chars": eff_max_chars,
-                "chunks_per_volume": eff_chunks_per_volume,
-                "speaker_counts": speaker_counts,
-                "chunks": chunks,
-            }
-            atomic_write_json(p["chunks"], chunks_doc)
-
-            # 2. Initialize or preserve checkpoint
+            # 1. Chunking & 2. Initialize or preserve checkpoint (never clobber chunk boundaries of an existing same-source checkpoint)
             display_name = src_file.stem or project_id
+            existing_chunks_doc = read_json(p["chunks"])
             checkpoint = read_json(p["checkpoint"])
-            if not isinstance(checkpoint, dict) or checkpoint.get("source_sha256") != source_sha256:
+            reuse_existing_checkpoint = isinstance(checkpoint, dict) and checkpoint.get("source_sha256") == source_sha256
+
+            if (
+                reuse_existing_checkpoint
+                and isinstance(existing_chunks_doc, dict)
+                and existing_chunks_doc.get("source_sha256") == source_sha256
+                and isinstance(existing_chunks_doc.get("chunks"), list)
+                and len(existing_chunks_doc["chunks"]) > 0
+            ):
+                chunks_doc = existing_chunks_doc
+                chunks = list(chunks_doc["chunks"])
+                speaker_counts = chunks_doc.get("speaker_counts") or extract_speakers_with_counts(raw_text)
+                total_volumes = int(
+                    chunks_doc.get("total_volumes")
+                    or ((max((int(c.get("volume_index", 0)) for c in chunks), default=-1) + 1) if chunks else 0)
+                )
+                if chunks_doc.get("source_path") != str(src_file) or chunks_doc.get("project_id") != project_id:
+                    chunks_doc["project_id"] = project_id
+                    chunks_doc["source_path"] = str(src_file)
+                    atomic_write_json(p["chunks"], chunks_doc)
+            else:
+                chunks = chunk_text(
+                    raw_text,
+                    target_chars=eff_target_chars,
+                    max_chars=eff_max_chars,
+                    chunks_per_volume=eff_chunks_per_volume,
+                )
+                speaker_counts = extract_speakers_with_counts(raw_text)
+                total_volumes = (max((c["volume_index"] for c in chunks), default=-1) + 1) if chunks else 0
+
+                chunks_doc = {
+                    "project_id": project_id,
+                    "source_path": str(src_file),
+                    "source_sha256": source_sha256,
+                    "total_chars": len(raw_text),
+                    "total_chunks": len(chunks),
+                    "total_volumes": total_volumes,
+                    "target_chars": eff_target_chars,
+                    "max_chars": eff_max_chars,
+                    "chunks_per_volume": eff_chunks_per_volume,
+                    "speaker_counts": speaker_counts,
+                    "chunks": chunks,
+                }
+                atomic_write_json(p["chunks"], chunks_doc)
+
+            if not reuse_existing_checkpoint:
                 now = int(time.time())
                 checkpoint = {
                     "project_id": project_id,
@@ -2578,6 +2603,12 @@ class TranslatorEngine:
                 atomic_write_json(p["checkpoint"], checkpoint)
             else:
                 cp_changed = False
+                if checkpoint.get("project_id") != project_id:
+                    checkpoint["project_id"] = project_id
+                    cp_changed = True
+                if checkpoint.get("source_path") != str(src_file):
+                    checkpoint["source_path"] = str(src_file)
+                    cp_changed = True
                 if not str(checkpoint.get("display_name") or "").strip():
                     checkpoint["display_name"] = display_name
                     cp_changed = True
@@ -2982,6 +3013,15 @@ class TranslatorEngine:
                 return int(c["volume_index"])
         return 0
 
+    def _chunk_display_index_map(
+        self,
+        chunks_doc: Dict[str, Any],
+        checkpoint: Dict[str, Any],
+    ) -> Dict[str, int]:
+        """Return 1-based display index mapping {chunk_id: index} matching get_chunk_page."""
+        leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
+        return {str(lf["chunk_id"]): idx for idx, lf in enumerate(leaves, start=1)}
+
     def _write_pilot_preview(
         self,
         project_id: str,
@@ -2990,13 +3030,16 @@ class TranslatorEngine:
     ) -> Path:
         p = self._paths(project_id)
         pilot_ids = checkpoint.get("pilot_chunk_ids", [])
+        idx_map = self._chunk_display_index_map(chunks_doc, checkpoint)
         lines = [f"# Pilot Preview — {project_id}\n"]
         for cid in pilot_ids:
             cid_str = str(cid)
+            disp_idx = idx_map.get(cid_str)
             state = checkpoint.get("chunks", {}).get(cid_str, {})
             src = self._get_chunk_source_text(chunks_doc, checkpoint, cid_str)
             dst = state.get("text", "")
-            lines.append(f"## Chunk #{cid_str} (status: {state.get('status')}, len_ratio: {state.get('len_ratio')})\n")
+            heading = f"## Chunk #{disp_idx} (id: {cid_str}, " if disp_idx is not None else f"## Chunk #{cid_str} ("
+            lines.append(f"{heading}status: {state.get('status')}, len_ratio: {state.get('len_ratio')})\n")
             lines.append("### 原文\n```text\n" + src.rstrip() + "\n```\n")
             lines.append("### 译文\n```text\n" + dst.rstrip() + "\n```\n")
         return atomic_write_text(p["pilot_preview"], "\n".join(lines))
@@ -3201,10 +3244,12 @@ class TranslatorEngine:
                 self._agent_activity.pop(project_id, None)
                 atomic_write_json(p["checkpoint"], checkpoint)
                 preview_path = self._write_pilot_preview(project_id, chunks_doc, checkpoint)
+                idx_map = self._chunk_display_index_map(chunks_doc, checkpoint)
                 done_payload: Dict[str, Any] = {
                     "project_id": project_id,
                     "next_action": "pilot_ready_for_review",
                     "pilot_chunk_ids": checkpoint["pilot_chunk_ids"],
+                    "pilot_display_indices": [idx_map.get(str(c)) for c in checkpoint["pilot_chunk_ids"]],
                     "pilot_preview_path": str(preview_path),
                 }
                 if last_eval is not None:
@@ -3220,6 +3265,7 @@ class TranslatorEngine:
             }
             atomic_write_json(p["checkpoint"], checkpoint)
 
+            idx_map = self._chunk_display_index_map(chunks_doc, checkpoint)
             src_text = self._get_chunk_source_text(chunks_doc, checkpoint, next_cid)
             matched_glossary = self._compact_glossary_for_llm(
                 match_glossary_for_chunk(src_text, rules.get("glossary", []))
@@ -3229,7 +3275,9 @@ class TranslatorEngine:
                 "project_id": project_id,
                 "next_action": "translate_pilot",
                 "chunk_id": next_cid,
+                "display_index": idx_map.get(next_cid),
                 "pilot_chunk_ids": checkpoint["pilot_chunk_ids"],
+                "pilot_display_indices": [idx_map.get(str(c)) for c in checkpoint["pilot_chunk_ids"]],
                 "source_text": src_text,
             }
             if matched_glossary:
@@ -3394,10 +3442,12 @@ class TranslatorEngine:
             all_done = all(lf["state"].get("status") in ("done", "done_external") for lf in leaves)
             checkpoint["stage"] = "completed" if all_done else "pilot_approved"
 
+            idx_map = {str(lf["chunk_id"]): idx for idx, lf in enumerate(leaves, start=1)}
             res: Dict[str, Any] = {
                 "project_id": project_id,
                 "promoted_chunk_ids": promoted,
                 "exemplar_chunk_id": locked_ex_cid,
+                "exemplar_display_index": idx_map.get(locked_ex_cid) if locked_ex_cid else None,
                 "exemplar_selection_source": ex_source,
                 "stage": checkpoint["stage"],
                 "total_chunks": len(leaves),
@@ -3432,6 +3482,7 @@ class TranslatorEngine:
                 res["stage"] = "running"
                 res["next_action"] = "translate"
                 res["chunk_id"] = next_cid
+                res["display_index"] = idx_map.get(next_cid)
                 res["volume_index"] = int(next_leaf["volume_index"])
                 res["source_text"] = src_text
                 if matched_glossary:
@@ -3741,11 +3792,13 @@ class TranslatorEngine:
             prev_context = self._get_prev_context(chunks_doc, checkpoint, next_cid)
             done_in_vol = sum(1 for lf in vol_leaves if lf["state"].get("status") in ("done", "done_external"))
 
+            idx_map = self._chunk_display_index_map(chunks_doc, checkpoint)
             res: Dict[str, Any] = {
                 "project_id": project_id,
                 "volume_index": volume_index,
                 "next_action": "translate",
                 "chunk_id": next_cid,
+                "display_index": idx_map.get(next_cid),
                 "source_text": src_text,
                 "volume_progress": f"{done_in_vol}/{len(vol_leaves)}",
             }
@@ -3976,6 +4029,13 @@ class TranslatorEngine:
                 raise ValueError("open_job_dir requires project_id when open_root is false.")
             target = self._resolve_job_dir_strict(project_id)
             if not target.is_dir():
+                try:
+                    alt = self._job_dir(project_id).resolve()
+                    if alt != root and root in alt.parents and alt.is_dir():
+                        target = alt
+                except ValueError:
+                    pass
+            if not target.is_dir():
                 raise FileNotFoundError(f"Job directory not found: {project_id}")
 
         if os.name == "nt" or sys.platform == "win32":
@@ -4002,6 +4062,14 @@ class TranslatorEngine:
             root = self.jobs_dir.resolve()
             deleted_ids: List[str] = []
             if delete_all:
+                for tid, st in list(self._bg_tasks.items()):
+                    if st.get("status") in ("running", "pausing"):
+                        ev = self._bg_cancel_events.get(tid)
+                        if ev is not None:
+                            ev.set()
+                        st["cancel_requested"] = True
+                        st["status"] = "cancelled"
+                        st["phase"] = "cancelled"
                 if root.exists():
                     for child in list(root.iterdir()):
                         resolved = child.resolve()
@@ -4020,10 +4088,27 @@ class TranslatorEngine:
             if not project_id:
                 raise ValueError("delete_job requires project_id when delete_all is false.")
             target = self._resolve_job_dir_strict(project_id)
+            if not target.is_dir():
+                try:
+                    alt = self._job_dir(project_id).resolve()
+                    if alt != root and root in alt.parents and alt.is_dir():
+                        target = alt
+                except ValueError:
+                    pass
+            match_pids = {str(project_id), target.name}
+            for tid, st in list(self._bg_tasks.items()):
+                if str(st.get("project_id") or "") in match_pids and st.get("status") in ("running", "pausing"):
+                    ev = self._bg_cancel_events.get(tid)
+                    if ev is not None:
+                        ev.set()
+                    st["cancel_requested"] = True
+                    st["status"] = "cancelled"
+                    st["phase"] = "cancelled"
             if target.is_dir():
                 shutil.rmtree(target)
-                deleted_ids.append(str(project_id))
-            self._agent_activity.pop(str(project_id), None)
+                deleted_ids.append(target.name)
+            for mp in match_pids:
+                self._agent_activity.pop(mp, None)
             return {
                 "deleted": bool(deleted_ids),
                 "delete_all": False,
@@ -4272,11 +4357,14 @@ class TranslatorEngine:
             chunks_doc, checkpoint, rules = self._load_project_docs(project_id)
             leaves = self._iter_leaf_chunks(chunks_doc, checkpoint)
             chunk_items = []
-            for lf in leaves:
+            idx_map: Dict[str, int] = {}
+            for idx, lf in enumerate(leaves, start=1):
                 st = lf["state"]
+                idx_map[str(lf["chunk_id"])] = idx
                 chunk_items.append(
                     {
                         "chunk_id": lf["chunk_id"],
+                        "index": idx,
                         "volume_index": lf["volume_index"],
                         "status": st.get("status", "pending"),
                         "provider": st.get("provider", ""),
@@ -4292,8 +4380,10 @@ class TranslatorEngine:
             active_task = self._get_active_task_summary(project_id)
             active_agent = self._get_active_agent_summary(project_id)
             agent_audit = self._collect_antigravity_ledger_audit(project_id, checkpoint)
+            ex_cid = str(status.get("exemplar_chunk_id") or "")
             return {
                 **status,
+                "exemplar_display_index": idx_map.get(ex_cid) if ex_cid else None,
                 "job_mode": self._infer_job_mode(checkpoint),
                 "display_name": self._resolve_display_name(checkpoint, project_id, chunks_doc),
                 "active_task": active_task,
@@ -5891,6 +5981,39 @@ class TranslatorEngine:
                 ]
                 cid_list = pending_leaves[:1] if pending_leaves else ([leaves[0]["chunk_id"]] if leaves else [])
 
+            pending_total = sum(
+                1
+                for lf in leaves
+                if lf["state"].get("status") in ("pending", "retry_pending", "in_progress")
+            )
+            abnormal_total = sum(
+                1
+                for lf in leaves
+                if lf["state"].get("status") in ("refused", "blocked", "suspect")
+            )
+            if leaves and eff_scope == "pilot_only" and pending_total == 0:
+                return {
+                    "ok": False,
+                    "rejected": True,
+                    "reason": "job_already_completed",
+                    "project_id": project_id,
+                    "message": (
+                        "该文件对应的翻译任务已全部完成，无需重复打样；"
+                        "如需重新从头打样翻译，请先在「历史任务与缓存库」中删除该任务缓存。"
+                    ),
+                }
+            if leaves and eff_scope == "pending" and pending_total == 0 and abnormal_total == 0:
+                return {
+                    "ok": False,
+                    "rejected": True,
+                    "reason": "job_already_completed",
+                    "project_id": project_id,
+                    "message": (
+                        "该文件对应的翻译任务已全部完成，无需重复直翻；"
+                        "如需重新从头翻译，请先在「历史任务与缓存库」中删除该任务缓存。"
+                    ),
+                }
+
             existing_fw_lane_count = 0
             if eff_mode == "epoch" and eff_scope not in ("pilot_only", "custom"):
                 raw_old_fw = checkpoint.get("flywheel")
@@ -7342,7 +7465,7 @@ class TranslatorEngine:
                                 for lf in end_leaves
                                 if lf["state"].get("status") in ("pending", "retry_pending", "in_progress")
                             )
-                            if end_leaves and remaining_pending == 0:
+                            if eff_scope != "pilot_only" and end_leaves and remaining_pending == 0:
                                 task_state["phase"] = "exporting"
                                 exp_info = self._auto_export_on_completion(project_id, end_leaves)
                                 task_state["exported_path"] = exp_info["export_path"]

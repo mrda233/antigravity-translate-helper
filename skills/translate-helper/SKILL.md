@@ -67,10 +67,10 @@ description: >-
 1. 用户确认后回复「试翻 3 片」（若用户未指定策略，**省略 `mode` 参数**，默认遵循面板 `pilot_mode`：`representative` 精选代表片 / `sequential` 顺序试翻；若用户口头明确要求「顺序试翻」或「精选试翻」，则显式传入 `mode="sequential"` 或 `mode="representative"`）后开始试翻：
    - 首次调用：`translate_job_run(action="pilot_step", project_id=..., count=3)`（或按用户指定传 `mode`）获取第 1 个试翻片（**首次领片会自动捎带一次完整 `style_guide_md`**，直接锁定遵守即可，后续片不再重复下发）。
    - 翻完后在下一步 `pilot_step` 中同回合提交 `chunk_id` 与 `translated_text`，捎带取回下一片。
-   - 每步聊天区仅输出单行确认（如 `✓ pilot #0`），直至返回 `next_action: "pilot_ready_for_review"`。
-2. 将 `pilot_preview_path` 与试翻切片号列表（`pilot_chunk_ids`）展示给用户审校，并提示用户三种后续操作：
+   - 每步聊天区仅输出单行确认（如 `✓ pilot #1`，**展示序号一律使用 1-based 的 `display_index` / `pilot_display_indices`**，与右侧矩阵 `#1` 起始一致；调用工具传 `chunk_id` / `exemplar_chunk_id` 时仍使用内部原始 `chunk_id`），直至返回 `next_action: "pilot_ready_for_review"`。
+2. 将 `pilot_preview_path` 与 1-based 试翻切片序号（`pilot_display_indices`）展示给用户审校，并提示用户三种后续操作：
    - 直接回复「确认，开始批翻」：自动锁定最优标杆块并进入批翻；
-   - 回复「把 #X 设为标杆并开始批翻」：调用 `approve_pilot(..., exemplar_chunk_id="X")` 锁定指定标杆；
+   - 回复「把 #X 设为标杆并开始批翻」：将 1-based `#X` 映射回对应的内部 `chunk_id` 后调用 `approve_pilot(..., exemplar_chunk_id=...)` 锁定指定标杆；
    - 回复「推翻当前试翻，重新试翻」（或微调规范后重翻）：调用 `pilot_step(..., reset=true)` 原地清理旧试翻与旧标杆并重新抽样试翻。
 3. 确认批翻时的调用分支：
    - **短尾直翻 / 试翻即全篇判断**：主对话可直接根据已知 `total_chunks - 已试翻片数 <= 3`（或整篇 `total_chunks <= 5`），**无需额外调用 `get_status`**，直接调用 `translate_job_run(action="approve_pilot", project_id=..., fetch_next=true, exemplar_chunk_id=<可选>)`：
@@ -104,7 +104,7 @@ description: >-
      - 保留原文本的说话人标签、引号与换行结构；
      - 若 `harmless_hint == true`，采用更克制中性、符合文学语境的含蓄表达完成忠实翻译；
      - 立即调用下一次 `translate_step`，传入 `chunk_id` 与 `translated_text`（同回合提交并领取下一片）；
-     - 聊天区仅回复单行确认（如 `✓ #14`），**严禁重复输出译文**。
+     - 聊天区仅回复单行确认（如 `✓ #14`，使用 1-based `display_index` 与右侧矩阵一致），**严禁重复输出译文**。
    - 收到 `next_action == "volume_done"` 后，向主对话汇报一行极简统计（如 `卷 0 完成：done=14, refused=1`；若返回包含 `auto_exported: true` 与 `export_path`，务必把 `export_path`、`done_count`、`abnormal_count` / `abnormal_chunk_ids` 一并带回）并立即结束。
 
 4. **异常重翻口令响应**：

@@ -4480,6 +4480,141 @@ class TestJobModeAndMutualExclusion(unittest.TestCase):
         self.assertFalse(ok_ext_b.get("rejected"))
         self.engine.wait_external_task(ok_ext_b["task_id"], timeout=5.0)
 
+    def test_chinese_stem_mode_isolation_completed_pilot_guard_and_chunk_preservation(self):
+        # Reproduce exact bug: Chinese-leading filename already completed in Agent mode,
+        # then piloted in External API mode.
+        src = self.root / "巧可甜恋1-千绘莉线-H剧本.txt"
+        src.write_text(
+            "\n\n".join([f"【千絵莉】\n「柚希くん、第{i}場のテスト台詞だよ！ゆっくり読んでね。」\n" for i in range(6)]),
+            encoding="utf-8",
+        )
+
+        # 1. Init and complete in Agent mode (auto-generated project_id must match disk dir & have no leading '_')
+        ag_init = self.engine.init_sample(
+            source_path=str(src),
+            guide_text="# 规范\n自然翻译。",
+            target_chars=80,
+            max_chars=140,
+            job_mode="agent",
+        )
+        ag_pid = ag_init["project_id"]
+        self.assertFalse(ag_pid.startswith("_"))
+        self.assertEqual(ag_pid, self.engine._job_dir(ag_pid).name)
+        self.assertEqual(ag_init["job_mode"], "agent")
+
+        # Complete every chunk in Agent mode
+        step = self.engine.translate_step(ag_pid, volume_index=0)
+        while step.get("next_action") == "translate":
+            step = self.engine.translate_step(
+                ag_pid,
+                volume_index=0,
+                chunk_id=step["chunk_id"],
+                translated_text=step["source_text"].replace("テスト台詞だよ！ゆっくり読んでね。", "测试台词哦！请慢慢看。"),
+            )
+        ag_status_before = self.engine.get_status(ag_pid, heal_stalled=False)
+        self.assertEqual(ag_status_before["progress_pct"], 100.0)
+        self.assertEqual(ag_status_before["exemplar_chunk_id"], "")
+
+        # 2. Launch External API pilot_only on the EXACT SAME file -> must isolate to ext_... project_id
+        _ProgrammableOpenAIHandler.handler_fn = (
+            lambda p, a, b: json.dumps({"top_chunk_ids": ["1", "2"]})
+            if "selecting translation exemplar chunks" in b["messages"][0]["content"]
+            else "【千绘莉】\n「柚希君，这是外部API打样译文哦！请慢慢看。」\n\n【千绘莉】\n「柚希君，这是外部API第二段打样译文哦！请慢慢看。」"
+        )
+        ext_pilot = self.engine.start_new_external_job(
+            source_path=str(src),
+            guide_text="# 规范\n自然翻译。",
+            target_chars=80,
+            max_chars=140,
+            api_id="main_api",
+            execution_mode="concurrent",
+            concurrency=1,
+            scope="pilot_only",
+            timeout_override=5.0,
+        )
+        self.assertTrue(ext_pilot["ok"])
+        ext_pid = ext_pilot["project_id"]
+        self.assertTrue(ext_pid.startswith("ext_"))
+        self.assertNotEqual(ext_pid, ag_pid)
+        self.assertEqual(ext_pid, self.engine._job_dir(ext_pid).name)
+        self.assertEqual(ext_pilot["job_mode"], "external")
+
+        pilot_st = self.engine.wait_external_task(ext_pilot["task_id"], timeout=5.0)
+        self.assertEqual(pilot_st["status"], "done")
+        self.assertEqual(pilot_st["exported_path"], "")  # pilot_only must never auto-export
+
+        # Agent job must remain completely untouched
+        ag_status_after = self.engine.get_status(ag_pid, heal_stalled=False)
+        self.assertEqual(ag_status_after["exemplar_chunk_id"], "")
+        self.assertEqual(ag_status_after["job_mode"], "agent")
+
+        # list_jobs must expose BOTH jobs with exact matching project_ids and separate job_modes
+        jobs_map = {j["project_id"]: j for j in self.engine.list_jobs()}
+        self.assertIn(ag_pid, jobs_map)
+        self.assertIn(ext_pid, jobs_map)
+        self.assertEqual(jobs_map[ag_pid]["job_mode"], "agent")
+        self.assertEqual(jobs_map[ext_pid]["job_mode"], "external")
+
+        # 3. Complete the external job, then re-clicking pilot_only or pending must reject with job_already_completed
+        ext_full = self.engine.start_external_translate(
+            project_id=ext_pid,
+            scope="pending",
+            api_profile_id="main_api",
+            execution_mode="concurrent",
+            concurrency=2,
+            timeout_override=5.0,
+        )
+        self.assertTrue(ext_full["ok"])
+        full_st = self.engine.wait_external_task(ext_full["task_id"], timeout=5.0)
+        self.assertEqual(full_st["status"], "done")
+        self.assertTrue(Path(full_st["exported_path"]).is_file())
+
+        re_pilot = self.engine.start_new_external_job(
+            source_path=str(src),
+            guide_text="# 规范\n自然翻译。",
+            target_chars=80,
+            max_chars=140,
+            api_id="main_api",
+            scope="pilot_only",
+            timeout_override=5.0,
+        )
+        self.assertFalse(re_pilot["ok"])
+        self.assertTrue(re_pilot["rejected"])
+        self.assertEqual(re_pilot["reason"], "job_already_completed")
+        self.assertEqual(re_pilot["project_id"], ext_pid)
+
+        re_full = self.engine.start_new_external_job(
+            source_path=str(src),
+            guide_text="# 规范\n自然翻译。",
+            target_chars=80,
+            max_chars=140,
+            api_id="main_api",
+            scope="pending",
+            timeout_override=5.0,
+        )
+        self.assertFalse(re_full["ok"])
+        self.assertTrue(re_full["rejected"])
+        self.assertEqual(re_full["reason"], "job_already_completed")
+
+        # 4. Re-running init_sample with different target_chars must NOT clobber existing chunks.json boundaries
+        orig_chunks_count = translator_engine.read_json(self.engine._paths(ext_pid)["chunks"])["total_chunks"]
+        self.engine.init_sample(
+            source_path=str(src),
+            project_id=ext_pid,
+            guide_text="# 规范\n自然翻译。",
+            target_chars=5000,
+            max_chars=6000,
+            job_mode="external",
+        )
+        after_chunks_count = translator_engine.read_json(self.engine._paths(ext_pid)["chunks"])["total_chunks"]
+        self.assertEqual(after_chunks_count, orig_chunks_count)
+
+        # 5. Legacy leading-underscore project_id compatibility for delete_job without weakening traversal guard
+        legacy_del = self.engine.delete_job(project_id=f"____{ag_pid}")
+        self.assertTrue(legacy_del["deleted"])
+        self.assertEqual(legacy_del["deleted_ids"], [ag_pid])
+        self.assertFalse((self.engine.jobs_dir / ag_pid).exists())
+
 
 class TestV150PilotExemplarAndAgentAudit(unittest.TestCase):
     def setUp(self):
@@ -4858,10 +4993,27 @@ class TestV150PilotExemplarAndAgentAudit(unittest.TestCase):
             max_chars=300,
         )
         p0 = self.engine.pilot_step("job_pilot_cnt", count=1, mode="sequential")
-        self.engine.pilot_step("job_pilot_cnt", chunk_id=p0["chunk_id"], translated_text=p0["source_text"].replace("こんにちは", "你好"))
+        self.assertEqual(p0["chunk_id"], "0")
+        self.assertEqual(p0["display_index"], 1)
+        self.assertEqual(p0["pilot_display_indices"], [1])
+        p_done = self.engine.pilot_step("job_pilot_cnt", chunk_id=p0["chunk_id"], translated_text=p0["source_text"].replace("こんにちは", "你好"))
+        self.assertEqual(p_done["pilot_display_indices"], [1])
+        preview_txt = Path(p_done["pilot_preview_path"]).read_text(encoding="utf-8")
+        self.assertIn("## Chunk #1 (id: 0,", preview_txt)
+        page_pilot = self.engine.get_chunk_page("job_pilot_cnt", page=1, page_size=100)
+        self.assertEqual(page_pilot["counts"]["pilot_pending"], 1)
+        self.assertEqual(page_pilot["counts"]["pending"], page_pilot["total_chunks"] - 1)
+        app = self.engine.approve_pilot("job_pilot_cnt", fetch_next=True)
+        self.assertEqual(app["exemplar_chunk_id"], "0")
+        self.assertEqual(app["exemplar_display_index"], 1)
+        if app.get("next_action") == "translate":
+            self.assertEqual(app["display_index"], 2)
         page = self.engine.get_chunk_page("job_pilot_cnt", page=1, page_size=100)
-        self.assertEqual(page["counts"]["pilot_pending"], 1)
-        self.assertEqual(page["counts"]["pending"], page["total_chunks"] - 1)
+        self.assertEqual(page["counts"]["pilot_pending"], 0)
+        self.assertEqual(page["counts"]["done"], 1)
+        detail = self.engine.get_job_detail("job_pilot_cnt")
+        self.assertEqual(detail["exemplar_display_index"], 1)
+        self.assertEqual(detail["chunks"][0]["index"], 1)
 
 
 if __name__ == "__main__":

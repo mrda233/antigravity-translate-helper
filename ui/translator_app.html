@@ -4309,6 +4309,24 @@ details.card[open] summary { margin-bottom: 8px; }
     }
   }
 
+  function getChunkDisplayLabel(chunkId) {
+    const cid = String(chunkId || "");
+    const d = state.jobDetail;
+    if (d) {
+      if (d.exemplar_chunk_id && String(d.exemplar_chunk_id) === cid && d.exemplar_display_index) {
+        return String(d.exemplar_display_index);
+      }
+      if (Array.isArray(d.chunks)) {
+        const foundIdx = d.chunks.findIndex(function (c) { return c && String(c.chunk_id) === cid; });
+        if (foundIdx >= 0) {
+          const item = d.chunks[foundIdx];
+          return String(item.index || (foundIdx + 1));
+        }
+      }
+    }
+    return cid;
+  }
+
   function renderAbnormalSection() {
     const d = state.jobDetail;
     const listEl = $("abnormalCardsList");
@@ -4348,7 +4366,8 @@ details.card[open] summary { margin-bottom: 8px; }
     const exBadge = $("jobExemplarBadge");
     if (exBadge) {
       if (d.exemplar_chunk_id) {
-        exBadge.textContent = "标杆 #" + d.exemplar_chunk_id;
+        const exDisp = getChunkDisplayLabel(d.exemplar_chunk_id);
+        exBadge.textContent = "标杆 #" + exDisp;
         exBadge.style.display = "inline-block";
       } else {
         exBadge.style.display = "none";
@@ -4394,7 +4413,8 @@ details.card[open] summary { margin-bottom: 8px; }
 
     toolbar.style.display = "flex";
     listEl.innerHTML = abnormal.map(function (c) {
-      const cidLabel = /^\d+$/.test(String(c.chunk_id)) ? String(c.chunk_id).padStart(2, "0") : String(c.chunk_id);
+      const dispNum = c.index ? String(c.index) : getChunkDisplayLabel(c.chunk_id);
+      const cidLabel = /^\d+$/.test(dispNum) ? dispNum.padStart(2, "0") : dispNum;
       const statusLabelMap = {
         refused: "拒翻",
         blocked: "截断",
@@ -4564,6 +4584,7 @@ details.card[open] summary { margin-bottom: 8px; }
           '<div class="row-between">' +
             '<span class="muted mono">' + escapeHtml(a.id) + "</span>" +
             '<div class="row">' +
+              '<button type="button" class="btn btn-sm api-copy-btn" data-id="' + escapeHtml(a.id) + '">复制</button>' +
               '<button type="button" class="btn btn-sm api-edit-btn" data-id="' + escapeHtml(a.id) + '">编辑</button>' +
               '<button type="button" class="btn btn-sm btn-danger api-del-btn" data-id="' + escapeHtml(a.id) + '">删除</button>' +
             "</div>" +
@@ -4685,7 +4706,10 @@ details.card[open] summary { margin-bottom: 8px; }
       badges.push('<span class="badge badge-done_external">并发 ' + runningN + " 片</span>");
     }
     if (exCid) {
-      badges.push('<span class="badge badge-done">标杆 #' + escapeHtml(exCid) + "</span>");
+      const exDisp = (state.jobDetail && (!st.project_id || state.jobDetail.project_id === st.project_id))
+        ? getChunkDisplayLabel(exCid)
+        : exCid;
+      badges.push('<span class="badge badge-done">标杆 #' + escapeHtml(exDisp) + "</span>");
     }
     if (abnN > 0) {
       badges.push('<span class="badge badge-suspect">异常 ' + abnN + "</span>");
@@ -4727,6 +4751,27 @@ details.card[open] summary { margin-bottom: 8px; }
       "</div>" +
       '<div class="progress-wrap" style="margin:5px 0 0;"><div class="progress-bar" style="width:' + pct + '%;"></div></div>' +
       footHtml;
+  }
+
+  function clearExternalTaskBannerIfMatches(deletedProjectId, clearAll) {
+    const matches = !!clearAll || (deletedProjectId && state.activeExtProjectId === deletedProjectId);
+    if (!matches) return;
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.activeExtTaskId = "";
+    state.activeExtProjectId = "";
+    state.activeExtStatus = "";
+    state.activeExtInFlight = 0;
+    state.activeExtCancelling = false;
+    const banner = $("extTaskBanner");
+    if (banner) {
+      banner.className = "banner banner-info";
+      banner.innerHTML = "";
+    }
+    renderMasterControlBar();
+    refreshChunkModalBusyState();
   }
 
   function startPollingExternalTask(taskId, projectId) {
@@ -5361,6 +5406,23 @@ details.card[open] summary { margin-bottom: 8px; }
     try {
       const res = await callTool("app_jobs", payload);
       if (res && res.rejected) {
+        if (res.reason === "job_already_completed") {
+          showToast(res.message || "该文件对应的翻译任务已全部完成，如需重译请先在历史任务库删除缓存", "info");
+          const completedPid = res.project_id ? String(res.project_id) : "";
+          if (completedPid) {
+            state.jobManuallyCleared = false;
+            state.emptyJobHint = "";
+            state.currentJobId = completedPid;
+            state.matrixPage = 1;
+            state.matrixFilter = "all";
+            state.matrixUserPaged = false;
+            closeExemplarPanel();
+          }
+          await loadJobs(completedPid || undefined);
+          await loadJobDetail();
+          await loadLaunchPreset();
+          return;
+        }
         if (res.reason === "agent_task_active" || !res.task_id) {
           showToast(res.message || "当前任务正由 Agent 翻译中，已锁定外部 API 启动", "danger");
           return;
@@ -5747,7 +5809,7 @@ details.card[open] summary { margin-bottom: 8px; }
           project_id: state.currentJobId,
           chunk_id: state.chunkModalCid
         });
-        showToast("已将切片 #" + state.chunkModalCid + " 设为标杆块", "success");
+        showToast("已将切片 #" + getChunkDisplayLabel(state.chunkModalCid) + " 设为标杆块", "success");
         await loadJobDetail();
         if (state.chunkModalData) {
           state.chunkModalData.is_exemplar = true;
@@ -6188,21 +6250,31 @@ details.card[open] summary { margin-bottom: 8px; }
   });
 
   // Tab 4: External API Modal
-  function openApiModal(a) {
-    $("apiModalTitle").textContent = a ? ("编辑节点: " + (a.name || a.id)) : "新增 API 节点";
-    $("apiId").value = a ? (a.id || "") : "";
-    $("apiName").value = a ? (a.name || "") : "";
+  function openApiModal(a, isCopy) {
+    const copyMode = Boolean(a && isCopy);
+    if (copyMode) {
+      $("apiModalTitle").textContent = "复制节点: " + (a.name || a.id);
+    } else {
+      $("apiModalTitle").textContent = a ? ("编辑节点: " + (a.name || a.id)) : "新增 API 节点";
+    }
+    $("apiId").value = (a && !copyMode) ? (a.id || "") : "";
+    $("apiName").value = a ? (copyMode ? ((a.name || a.id || "") + " (副本)") : (a.name || "")) : "";
     $("apiBaseUrl").value = a ? (a.base_url || "") : "";
     $("apiModel").value = a ? (a.model || "") : "";
-    $("apiKey").value = a ? (a.api_key || "") : "";
+    $("apiKey").value = (a && !copyMode) ? (a.api_key || "") : "";
+    $("apiKey").type = "password";
+    if ($("btnToggleKey")) $("btnToggleKey").textContent = "显示";
     $("apiTimeout").value = a && a.timeout_sec ? a.timeout_sec : 90;
     $("apiTemp").value = a && typeof a.temperature === "number" ? a.temperature : 0.3;
     if ($("apiReasoningEffort")) {
       $("apiReasoningEffort").value = (a && a.reasoning_effort) ? String(a.reasoning_effort) : "";
     }
-    $("apiDefault").checked = !!(a && a.is_default);
-    $("apiTestResult").textContent = "";
+    $("apiDefault").checked = !!(a && !copyMode && a.is_default);
+    $("apiTestResult").textContent = copyMode ? "已复制配置并清空 API Key，请填入新 Key 后保存。" : "";
     openOverlay("apiOverlay");
+    if (copyMode && $("apiKey")) {
+      $("apiKey").focus();
+    }
   }
 
   function readApiModal() {
@@ -6234,9 +6306,12 @@ details.card[open] summary { margin-bottom: 8px; }
     if (!target || !target.dataset) return;
     const id = target.dataset.id;
     if (!id) return;
-    if (target.classList.contains("api-edit-btn")) {
+    if (target.classList.contains("api-copy-btn")) {
       const found = state.apis.find(function (a) { return a.id === id; });
-      if (found) openApiModal(found);
+      if (found) openApiModal(found, true);
+    } else if (target.classList.contains("api-edit-btn")) {
+      const found = state.apis.find(function (a) { return a.id === id; });
+      if (found) openApiModal(found, false);
     } else if (target.classList.contains("api-del-btn")) {
       try {
         await callTool("app_apis", { action: "delete", profile_id: id });
@@ -6476,6 +6551,7 @@ details.card[open] summary { margin-bottom: 8px; }
       resetClearAllBtn();
       try {
         const res = await callTool("app_jobs", { action: "delete_job", delete_all: true });
+        clearExternalTaskBannerIfMatches("", true);
         state.currentJobId = "";
         state.jobDetail = null;
         syncJobsUI(res && res.jobs ? res.jobs : []);
@@ -6558,6 +6634,7 @@ details.card[open] summary { margin-bottom: 8px; }
       try {
         const deletedWasCurrent = state.currentJobId === id;
         const res = await callTool("app_jobs", { action: "delete_job", project_id: id });
+        clearExternalTaskBannerIfMatches(id, false);
         if (deletedWasCurrent) {
           state.currentJobId = "";
           state.jobDetail = null;
